@@ -22,23 +22,29 @@ VisionRunningMode = mp.tasks.vision.RunningMode
 def mediapipe_modelleri_yukle():
     pose_lm, hand_lm = None, None
     if os.path.exists(POSE_MODEL_YOL):
-        pose_opts = PoseLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=POSE_MODEL_YOL),
-            running_mode=VisionRunningMode.IMAGE,
-            num_poses=1,
-            min_pose_detection_confidence=0.75,
-            min_pose_presence_confidence=0.75,
-        )
-        pose_lm = PoseLandmarker.create_from_options(pose_opts)
+        try:
+            pose_opts = PoseLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=POSE_MODEL_YOL),
+                running_mode=VisionRunningMode.IMAGE,
+                num_poses=1,
+                min_pose_detection_confidence=0.75,
+                min_pose_presence_confidence=0.75,
+            )
+            pose_lm = PoseLandmarker.create_from_options(pose_opts)
+        except Exception:
+            pose_lm = None
     if os.path.exists(HAND_MODEL_YOL):
-        hand_opts = HandLandmarkerOptions(
-            base_options=BaseOptions(model_asset_path=HAND_MODEL_YOL),
-            running_mode=VisionRunningMode.IMAGE,
-            num_hands=2,
-            min_hand_detection_confidence=0.75,
-            min_hand_presence_confidence=0.75,
-        )
-        hand_lm = HandLandmarker.create_from_options(hand_opts)
+        try:
+            hand_opts = HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=HAND_MODEL_YOL),
+                running_mode=VisionRunningMode.IMAGE,
+                num_hands=2,
+                min_hand_detection_confidence=0.75,
+                min_hand_presence_confidence=0.75,
+            )
+            hand_lm = HandLandmarker.create_from_options(hand_opts)
+        except Exception:
+            hand_lm = None
     return pose_lm, hand_lm
 
 
@@ -93,16 +99,64 @@ def tam_gorsel_analiz_et(img_bgr, model_ai_q95, model_ai_q40, olasilik_ve_sure_f
     }
 
 
+def _bgr_to_rgb_uint8(img_girdi) -> np.ndarray:
+    """OpenCV BGR/BGRA/gri veya PIL.Image girdisini guvenli bicimde bitisik RGB uint8 NumPy dizisine cevirir."""
+    if not isinstance(img_girdi, np.ndarray):
+        arr = np.asarray(img_girdi)
+        if arr.ndim == 2:
+            arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+        elif arr.ndim == 3 and arr.shape[2] == 4:
+            arr = arr[:, :, :3]
+        return np.ascontiguousarray(arr, dtype=np.uint8)
+    arr = img_girdi
+    if arr.dtype != np.uint8:
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
+    if arr.ndim == 2:
+        rgb_arr = cv2.cvtColor(arr, cv2.COLOR_GRAY2RGB)
+    elif arr.ndim == 3 and arr.shape[2] == 4:
+        rgb_arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2RGB)
+    else:
+        rgb_arr = cv2.cvtColor(arr, cv2.COLOR_BGR2RGB)
+    return np.ascontiguousarray(rgb_arr, dtype=np.uint8)
+
+
+def _pasif_anatomi_sonuc(cizim_rgb: np.ndarray, t0: float, not_metni: str) -> dict:
+    return {
+        "anatomi_skoru": 0.0,
+        "has_anatomy": False,
+        "pose_bulundu": False,
+        "el_sayisi": 0,
+        "ms_anatomi": float((time.perf_counter() - t0) * 1000.0),
+        "durum": "%0,0 / Tespit Yok (Pasif)",
+        "detaylar": [not_metni],
+        "cizim_rgb": cizim_rgb,
+    }
+
+
 def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
     """MediaPipe Pose ve Hands ile omuz-kalca-govde oranlari, sol-sag uzuv simetrisi
     ve el/parmak oran tutarliligini inceleyerek [0, 1] arasinda Anatomik Anomali Skoru
     ve milisaniye (ms) cikarim suresini uretir."""
     t0 = time.perf_counter()
-    h, w = img_bgr.shape[:2]
-    rgb = np.ascontiguousarray(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB))
-    mp_img = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+    rgb_arr = _bgr_to_rgb_uint8(img_bgr)
+    h, w = rgb_arr.shape[:2]
+    cizim_rgb = rgb_arr.copy()
 
-    cizim_rgb = rgb.copy()
+    if pose_lm is None and hand_lm is None:
+        return _pasif_anatomi_sonuc(
+            cizim_rgb, t0, "MediaPipe anatomi modelleri pasif — anatomi katmanı devre dışı (%0 ağırlık)."
+        )
+
+    try:
+        mp_img = mp.Image(
+            image_format=mp.ImageFormat.SRGB,
+            data=np.ascontiguousarray(rgb_arr, dtype=np.uint8),
+        )
+    except Exception:
+        return _pasif_anatomi_sonuc(
+            cizim_rgb, t0, "MediaPipe görüntü sarmalama uyumsuzluğu — anatomi katmanı güvenli pasif (%0 ağırlık)."
+        )
+
     alt_skorlar = []
     detaylar = []
     pose_bulundu = False
@@ -110,8 +164,11 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
 
     # 1) POSE (Govde ve Uzuv Oranlari — siki gorunurluk dogrulamasi)
     if pose_lm is not None:
-        pose_res = pose_lm.detect(mp_img)
-        if pose_res.pose_landmarks and len(pose_res.pose_landmarks) > 0:
+        try:
+            pose_res = pose_lm.detect(mp_img)
+        except Exception:
+            pose_res = None
+        if pose_res is not None and pose_res.pose_landmarks and len(pose_res.pose_landmarks) > 0:
             lm = pose_res.pose_landmarks[0]
 
             def pt(idx):
@@ -185,8 +242,11 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
 
     # 2) HANDS (El ve Parmak Oran Tutarliligi — el guveni >= 0.75 sarti)
     if hand_lm is not None:
-        hand_res = hand_lm.detect(mp_img)
-        if hand_res.hand_landmarks:
+        try:
+            hand_res = hand_lm.detect(mp_img)
+        except Exception:
+            hand_res = None
+        if hand_res is not None and hand_res.hand_landmarks:
             handedness_list = getattr(hand_res, "handedness", None) or []
             for h_idx, hlm in enumerate(hand_res.hand_landmarks):
                 h_score = 1.0

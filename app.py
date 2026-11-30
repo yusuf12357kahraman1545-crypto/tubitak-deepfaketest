@@ -2201,7 +2201,10 @@ if aktif_veri_kaynagi is not None:
         st.warning("⚠️ Analiz edilecek geçerli kare bulunamadı.")
     else:
         try:
-            with st.spinner("Çok ölçekli analiz yürütülüyor (4 Ana Model, Tam Sahne 2B FFT/ELA, MediaPipe, Dış ViT & Jüri Yorumu)..."):
+            with st.container(), st.status(
+                "Çok ölçekli analiz yürütülüyor (4 Ana Model, Tam Sahne 2B FFT/ELA, MediaPipe, Dış ViT & Jüri Yorumu)...",
+                expanded=True,
+            ) as analiz_durum:
                 kareler = [k["yuz"] for k in kare_kayitlari if k["yuz"] is not None]
                 tam_kareler = [k["ham"] for k in kare_kayitlari]
                 yuz_var = len(kareler) > 0
@@ -2838,6 +2841,11 @@ if aktif_veri_kaynagi is not None:
                         st.session_state["kaydedilen_hashler"].add(veri_hash)
                     except Exception:
                         pass
+                analiz_durum.update(
+                    label="✅ Çok ölçekli adli analiz tamamlandı.",
+                    state="complete",
+                    expanded=False,
+                )
 
             # --- 1) EN TEPE: TEK BAKIŞTA NİHAİ SONUÇ KARTI (3 DURUMLU: GERÇEK / KISMİ HİBRİT / SAHTE) ---
             if hibrit_manipulasyon:
