@@ -1,0 +1,13 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+streamlit>=1.38.0,<2.0.0
+torch>=2.2.0,<3.0.0
+torchvision>=0.17.0,<1.0.0
+opencv-python-headless>=4.9.0,<6.0.0
+mediapipe>=0.10.14,<2.0.0
+transformers>=4.40.0,<6.0.0
+Pillow>=10.0.0,<15.0.0
+numpy>=1.26.0,<3.0.0
+pandas>=2.1.0,<3.0.0
+protobuf>=4.25.3,<8.0.0
+python-dotenv>=1.0.0,<2.0.0
+google-genai>=3.2.0,<4.0.0
