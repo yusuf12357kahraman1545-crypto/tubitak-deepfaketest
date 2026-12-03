@@ -70,7 +70,8 @@ def tam_gorsel_analiz_et(img_bgr, model_ai_q95, model_ai_q40, olasilik_ve_sure_f
     p_q40, ms_q40 = olasilik_ve_sure_fn(model_ai_q40, tam_224)
 
     t_sinyal = time.perf_counter()
-    log_mag, radyal_profil, ela_harita, yf_oran, of_oran, ela_ort, ela_orta_oran, blok_orani = fft_ve_ela_hesapla(tam_224)
+    # ELA ve 8x8 JPEG blok izi orijinal cozunurluklu img_bgr uzerinde (resize oncesi) hesaplanir
+    log_mag, radyal_profil, ela_harita, yf_oran, of_oran, ela_ort, ela_orta_oran, blok_orani = fft_ve_ela_hesapla(img_bgr)
     ms_fft_ela = (time.perf_counter() - t_sinyal) * 1000.0
 
     model_skor = 0.5 * p_q95 + 0.5 * p_q40
@@ -172,7 +173,12 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
             lm = pose_res.pose_landmarks[0]
 
             def pt(idx):
-                return (lm[idx].x * w, lm[idx].y * h, float(getattr(lm[idx], "visibility", 0.0) or 0.0))
+                return (
+                    lm[idx].x * w,
+                    lm[idx].y * h,
+                    float(getattr(lm[idx], "visibility", 0.0) or 0.0),
+                    float(getattr(lm[idx], "z", 0.0) or 0.0),
+                )
 
             temel_eklemler = (11, 12, 13, 14, 23, 24)  # omuz, dirsek, kalca
             ana_govde_eklemler = (11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28)
@@ -200,47 +206,59 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
                 l_hp, r_hp = pt(23), pt(24)
 
                 omuz_gen = _mesafe(l_sh, r_sh) if (l_sh[2] >= 0.65 and r_sh[2] >= 0.65) else 0.0
+                orta_omuz = ((l_sh[0] + r_sh[0]) * 0.5, (l_sh[1] + r_sh[1]) * 0.5)
+                orta_kalca = ((l_hp[0] + r_hp[0]) * 0.5, (l_hp[1] + r_hp[1]) * 0.5)
+                govde_boy = _mesafe(orta_omuz, orta_kalca) if (l_hp[2] >= 0.65 and r_hp[2] >= 0.65) else 0.0
 
-                # a) Omuz / Kalca ve Govde / Omuz Orani
-                if omuz_gen > 12.0 and l_hp[2] >= 0.65 and r_hp[2] >= 0.65:
-                    kalca_gen = _mesafe(l_hp, r_hp)
-                    orta_omuz = ((l_sh[0] + r_sh[0]) * 0.5, (l_sh[1] + r_sh[1]) * 0.5)
-                    orta_kalca = ((l_hp[0] + r_hp[0]) * 0.5, (l_hp[1] + r_hp[1]) * 0.5)
-                    govde_boy = _mesafe(orta_omuz, orta_kalca)
+                # Perspektif / omuz donuklugu filtresi: kamera acisi nedeniyle 2B kisa gorunmeyi AI anomalisi sayma
+                omuz_z_fark = abs(l_sh[3] - r_sh[3])
+                yan_donuk_pose = (omuz_z_fark > 0.14) or (
+                    govde_boy > 12.0 and omuz_gen > 0.0 and (omuz_gen / govde_boy) < 0.42
+                )
 
-                    if kalca_gen > 8.0:
-                        omuz_kalca_oran = omuz_gen / kalca_gen
-                        s_ok = _aralik_anomali(omuz_kalca_oran, 0.85, 2.15, 0.65)
-                        alt_skorlar.append(s_ok)
-                        detaylar.append(f"Omuz/Kalça oranı: {omuz_kalca_oran:.2f} (anomali: %{s_ok*100:.0f})")
+                if yan_donuk_pose:
+                    detaylar.append(
+                        f"Omuz perspektif dönüklüğü tespit edildi (Δz={omuz_z_fark:.2f}) — 2B gövde/kol projeksiyon oranları filtrelendi."
+                    )
+                else:
+                    # a) Omuz / Kalca ve Govde / Omuz Orani
+                    if omuz_gen > 12.0 and l_hp[2] >= 0.65 and r_hp[2] >= 0.65:
+                        kalca_gen = _mesafe(l_hp, r_hp)
+                        if kalca_gen > 8.0:
+                            omuz_kalca_oran = omuz_gen / kalca_gen
+                            s_ok = _aralik_anomali(omuz_kalca_oran, 0.85, 2.15, 0.65)
+                            alt_skorlar.append(s_ok)
+                            detaylar.append(f"Omuz/Kalça oranı: {omuz_kalca_oran:.2f} (anomali: %{s_ok*100:.0f})")
 
-                    if govde_boy > 12.0:
-                        govde_omuz_oran = govde_boy / omuz_gen
-                        s_go = _aralik_anomali(govde_omuz_oran, 0.95, 2.35, 0.70)
-                        alt_skorlar.append(s_go)
-                        detaylar.append(f"Gövde/Omuz oranı: {govde_omuz_oran:.2f} (anomali: %{s_go*100:.0f})")
+                        if govde_boy > 12.0:
+                            govde_omuz_oran = govde_boy / omuz_gen
+                            s_go = _aralik_anomali(govde_omuz_oran, 0.95, 2.35, 0.70)
+                            alt_skorlar.append(s_go)
+                            detaylar.append(f"Gövde/Omuz oranı: {govde_omuz_oran:.2f} (anomali: %{s_go*100:.0f})")
 
-                # b) Sol - Sag Ust Kol Simetrisi
-                if l_sh[2] >= 0.65 and l_el[2] >= 0.65 and r_sh[2] >= 0.65 and r_el[2] >= 0.65:
-                    sol_ust_kol = _mesafe(l_sh, l_el)
-                    sag_ust_kol = _mesafe(r_sh, r_el)
-                    if max(sol_ust_kol, sag_ust_kol) > 10.0:
-                        fark_ust = abs(sol_ust_kol - sag_ust_kol) / max(sol_ust_kol, sag_ust_kol)
-                        s_uk = _aralik_anomali(fark_ust, 0.0, 0.32, 0.35)
-                        alt_skorlar.append(s_uk)
-                        detaylar.append(f"Sol–Sağ üst kol farkı: %{fark_ust*100:.1f} (anomali: %{s_uk*100:.0f})")
+                    # b) Sol - Sag Ust Kol Simetrisi (derinlik / ileri uzatma perspektif korumali)
+                    if l_sh[2] >= 0.65 and l_el[2] >= 0.65 and r_sh[2] >= 0.65 and r_el[2] >= 0.65:
+                        kol_z_fark = abs(abs(l_el[3] - l_sh[3]) - abs(r_el[3] - r_sh[3]))
+                        sol_ust_kol = _mesafe(l_sh, l_el)
+                        sag_ust_kol = _mesafe(r_sh, r_el)
+                        if max(sol_ust_kol, sag_ust_kol) > 10.0 and kol_z_fark <= 0.16:
+                            fark_ust = abs(sol_ust_kol - sag_ust_kol) / max(sol_ust_kol, sag_ust_kol)
+                            s_uk = _aralik_anomali(fark_ust, 0.0, 0.32, 0.35)
+                            alt_skorlar.append(s_uk)
+                            detaylar.append(f"Sol–Sağ üst kol farkı: %{fark_ust*100:.1f} (anomali: %{s_uk*100:.0f})")
 
-                # c) Sol - Sag On Kol (Forearm) Simetrisi
-                if l_el[2] >= 0.65 and l_wr[2] >= 0.65 and r_el[2] >= 0.65 and r_wr[2] >= 0.65:
-                    sol_on_kol = _mesafe(l_el, l_wr)
-                    sag_on_kol = _mesafe(r_el, r_wr)
-                    if max(sol_on_kol, sag_on_kol) > 10.0:
-                        fark_on = abs(sol_on_kol - sag_on_kol) / max(sol_on_kol, sag_on_kol)
-                        s_ok2 = _aralik_anomali(fark_on, 0.0, 0.35, 0.35)
-                        alt_skorlar.append(s_ok2)
-                        detaylar.append(f"Sol–Sağ ön kol farkı: %{fark_on*100:.1f} (anomali: %{s_ok2*100:.0f})")
+                    # c) Sol - Sag On Kol (Forearm) Simetrisi (derinlik perspektif korumali)
+                    if l_el[2] >= 0.65 and l_wr[2] >= 0.65 and r_el[2] >= 0.65 and r_wr[2] >= 0.65:
+                        onkol_z_fark = abs(abs(l_wr[3] - l_el[3]) - abs(r_wr[3] - r_el[3]))
+                        sol_on_kol = _mesafe(l_el, l_wr)
+                        sag_on_kol = _mesafe(r_el, r_wr)
+                        if max(sol_on_kol, sag_on_kol) > 10.0 and onkol_z_fark <= 0.16:
+                            fark_on = abs(sol_on_kol - sag_on_kol) / max(sol_on_kol, sag_on_kol)
+                            s_ok2 = _aralik_anomali(fark_on, 0.0, 0.35, 0.35)
+                            alt_skorlar.append(s_ok2)
+                            detaylar.append(f"Sol–Sağ ön kol farkı: %{fark_on*100:.1f} (anomali: %{s_ok2*100:.0f})")
 
-    # 2) HANDS (El ve Parmak Oran Tutarliligi — el guveni >= 0.75 sarti)
+    # 2) HANDS (El ve Parmak Oran Tutarliligi — el guveni >= 0.75 + yumruk/bukulu parmak filtresi)
     if hand_lm is not None:
         try:
             hand_res = hand_lm.detect(mp_img)
@@ -269,9 +287,22 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
                     (17, 18, 19, 20), # serce
                 ]
                 parmak_oranlari = []
+                bukulu_parmak_sayisi = 0
                 for m, p1, p2, tip in parmak_zincirleri:
                     uzunluk = _mesafe(pts[m], pts[p1]) + _mesafe(pts[p1], pts[p2]) + _mesafe(pts[p2], pts[tip])
+                    duz_mesafe = _mesafe(pts[m], pts[tip])
+                    duzluk = duz_mesafe / max(uzunluk, 1e-6)
+                    bilek_uc = _mesafe(pts[0], pts[tip])
+                    bilek_pip = _mesafe(pts[0], pts[p1])
+                    if duzluk < 0.72 or bilek_uc <= bilek_pip * 1.05:
+                        bukulu_parmak_sayisi += 1
                     parmak_oranlari.append(uzunluk / avuc_boy)
+
+                if bukulu_parmak_sayisi >= 2:
+                    detaylar.append(
+                        f"El #{el_sayisi} (güven %{h_score*100:.0f}): yumruk/bükülü parmak pozu ({bukulu_parmak_sayisi}/4 bükülü) — yanlış pozitif filtresi uygulandı."
+                    )
+                    continue
 
                 ort_parmak_avuc = float(np.mean(parmak_oranlari))
                 s_el1 = _aralik_anomali(ort_parmak_avuc, 0.45, 1.45, 0.50)

@@ -19,7 +19,6 @@ import pandas as pd
 import streamlit as st
 import torch
 from PIL import Image
-from transformers import pipeline
 
 from anatomi_ve_sahne import (
     anatomi_analiz_et,
@@ -724,45 +723,25 @@ def modelleri_yukle():
         pose_lm, hand_lm = mediapipe_modelleri_yukle()
     except Exception:
         pose_lm, hand_lm = None, None
+    gc.collect()
     return detector, haar_cascade, modeller, sahne_hibrit, pose_lm, hand_lm
 
 
-@st.cache_resource(show_spinner=False)
+BULUT_DIS_MODEL_ETIKET = "Bulut Hafif Modu: Pasif"
+
+
 def dis_ai_modeli_yukle():
-    try:
-        return (
-            pipeline(
-                "image-classification",
-                model=GENEL_AI_MODEL,
-                device=0 if cihaz == "cuda" else -1,
-            ),
-            None,
-        )
-    except Exception:
-        try:
-            return (
-                pipeline(
-                    "image-classification",
-                    model=GENEL_AI_MODEL,
-                    device=0 if cihaz == "cuda" else -1,
-                    model_kwargs={"local_files_only": True},
-                ),
-                None,
-            )
-        except Exception as hata:
-            return None, str(hata)
+    """Streamlit Community Cloud (~1 GB RAM) sınırını aşmamak için ağır HuggingFace Transformers / CLIP model yüklemesi devre dışıdır."""
+    return None, BULUT_DIS_MODEL_ETIKET
 
 
-_HIBRIT_V2_CACHE: Dict[str, torch.nn.Module] = {}
-
-
+@st.cache_resource(show_spinner=False)
 def hibrit_v2_modelleri_getir() -> Dict[str, torch.nn.Module]:
-    """Özgün CiftDalliHibritAgV2 (v2_c23, v2_c40) ağırlıklarını yükler; eğitim yeni tamamlandıysa otomatik algılar."""
-    if len(_HIBRIT_V2_CACHE) == 2 or hibrit_v2_olustur is None:
-        return _HIBRIT_V2_CACHE
+    """Özgün CiftDalliHibritAgV2 (v2_c23, v2_c40) ağırlıklarını @st.cache_resource ile yükler."""
+    yuklu: Dict[str, torch.nn.Module] = {}
+    if hibrit_v2_olustur is None:
+        return yuklu
     for anahtar, dosya_ad in (("v2_c23", "hibrit_v2_c23.pth"), ("v2_c40", "hibrit_v2_c40.pth")):
-        if anahtar in _HIBRIT_V2_CACHE:
-            continue
         yol = os.path.join(MODEL_DIR, dosya_ad)
         if not os.path.isfile(yol):
             continue
@@ -780,16 +759,37 @@ def hibrit_v2_modelleri_getir() -> Dict[str, torch.nn.Module]:
                 for _ in range(3):
                     hv2(dummy, return_gates=True)
                 del dummy
-            _HIBRIT_V2_CACHE[anahtar] = hv2
+            yuklu[anahtar] = hv2
         except Exception:
             pass
-    return _HIBRIT_V2_CACHE
+    gc.collect()
+    return yuklu
+
+
+def _admin_pin_al() -> str:
+    """Test geçmişi sıfırlama koruması için ADMIN_PIN değerini ortam veya st.secrets üzerinden okur."""
+    pin = os.getenv("ADMIN_PIN", "").strip()
+    if pin:
+        return pin
+    try:
+        gizli = st.secrets.get("ADMIN_PIN", "")
+        if gizli:
+            return str(gizli).strip()
+    except Exception:
+        pass
+    return ""
+
+
+def _yerel_ortam_mi() -> bool:
+    """Uygulamanın bulut (Streamlit Cloud / Linux container) değil yerel Windows masaüstünde çalıştığını denetler."""
+    return os.name == "nt" and not os.path.isdir("/mount/src")
 
 
 detector, haar_cascade, modeller, sahne_hibrit_model, pose_lm, hand_lm = modelleri_yukle()
 hibrit_v2_modeller = hibrit_v2_modelleri_getir()
 ai_pipe, dis_ai_hata = dis_ai_modeli_yukle()
 gemini_hazir = bool(_gemini_api_key_al())
+gc.collect()
 
 
 def _guvenli_anatomi_analiz(img_bgr: np.ndarray) -> Dict[str, Any]:
@@ -1106,10 +1106,10 @@ def gradcam_onbellekli(yuz_bytes: bytes, model_ad: str, hedef: int = 1):
     cam = cv2.resize(cam, (224, 224))
     cam = (cam - cam.min()) / (cam.max() - cam.min() + 1e-8)
     isi = cv2.applyColorMap(np.uint8(255 * cam), cv2.COLORMAP_JET)
-    return (
-        cv2.cvtColor(cv2.addWeighted(yuz_bgr, 0.55, isi, 0.45, 0), cv2.COLOR_BGR2RGB),
-        ham_max,
-    )
+    sonuc_rgb = cv2.cvtColor(cv2.addWeighted(yuz_bgr, 0.55, isi, 0.45, 0), cv2.COLOR_BGR2RGB)
+    del x, out, a, g, act, grad
+    gc.collect()
+    return sonuc_rgb, ham_max
 
 
 @st.cache_data(show_spinner=False, max_entries=32)
@@ -1174,6 +1174,7 @@ def coklu_xai_ve_sinyal_onbellekli(kare_bytes: bytes, model_ad: str, hedef: int)
         ela_orta_oran,
         blok_orani,
     ) = fft_ve_ela_hesapla(aktif_kare)
+    gc.collect()
     ms_xai = (time.perf_counter() - t0) * 1000.0
     return (
         cam_gc,
@@ -1278,6 +1279,9 @@ def _video_hibrit_manipulasyon_hesapla(
             "min_risk_pct": tek_r,
             "avg_risk_pct": tek_r,
             "max_risk_pct": tek_r,
+            "delta_risk_ort": 0.0,
+            "delta_risk_maks": 0.0,
+            "risk_std": 0.0,
             "peak_frames": [],
         }
 
@@ -1289,6 +1293,10 @@ def _video_hibrit_manipulasyon_hesapla(
     min_r = float(min(frame_risks_pct))
     max_r = float(max(frame_risks_pct))
     ort_r = float(np.mean(frame_risks_pct))
+    diffs = [abs(float(frame_risks_pct[i]) - float(frame_risks_pct[i - 1])) for i in range(1, n)]
+    delta_ort = float(np.mean(diffs)) if diffs else 0.0
+    delta_maks = float(max(diffs)) if diffs else 0.0
+    risk_std = float(np.std(frame_risks_pct))
 
     sirali_zirveler = sorted(
         [{"frame": i + 1, "risk_pct": round(float(r), 1)} for i, r in enumerate(frame_risks_pct) if r >= 75.0],
@@ -1311,6 +1319,9 @@ def _video_hibrit_manipulasyon_hesapla(
         "min_risk_pct": round(min_r, 1),
         "avg_risk_pct": round(ort_r, 1),
         "max_risk_pct": round(max_r, 1),
+        "delta_risk_ort": round(delta_ort, 1),
+        "delta_risk_maks": round(delta_maks, 1),
+        "risk_std": round(risk_std, 1),
         "peak_frames": sirali_zirveler,
     }
 
@@ -1327,19 +1338,30 @@ def _yerel_uzman_yorumu(ozet: Dict[str, Any]) -> str:
     medya_etiket = f"{kare_sayisi} eşit aralıklı video karesi" if is_video else "tekil görüntü"
     if hibrit_video:
         c1 = (
-            f"İncelenen {medya_etiket} üzerinde %{risk:.1f} birleşik risk skoru (kare ortalaması %{float(v_tel.get('avg_risk_pct', 0.0)):.1f}) hesaplanmış olup videodaki ana görseller "
-            f"gerçek kamera profili taşısa da (karelerin %{float(v_tel.get('real_frames_ratio_pct', 0.0)):.1f}'i <%35 riskli), "
+            f"İncelenen {medya_etiket} üzerinde %{risk:.1f} birleşik risk skoru (kare ortalaması %{float(v_tel.get('avg_risk_pct', 0.0)):.1f}, "
+            f"zamansal sıçrama ΔRisk ort. {float(v_tel.get('delta_risk_ort', 0.0)):.1f} / maks. {float(v_tel.get('delta_risk_maks', 0.0)):.1f} puan) "
+            f"hesaplanmış olup videodaki ana görseller gerçek kamera profili taşısa da (karelerin %{float(v_tel.get('real_frames_ratio_pct', 0.0)):.1f}'i <%35 riskli), "
             f"belirli karelerde (maksimum %{float(v_tel.get('max_risk_pct', risk)):.1f} risk; ≥%75 zirve oranı "
             f"%{float(v_tel.get('ai_peak_frames_ratio_pct', 0.0)):.1f}) yapay zekâ ile birleştirme, geçiş veya oynama yapıldığı görülmektedir."
         )
     elif sahte_mi:
+        zamansal_ek = (
+            f" (kareler arası sıçrama ΔRisk ort. {float(v_tel.get('delta_risk_ort', 0.0)):.1f} / maks. {float(v_tel.get('delta_risk_maks', 0.0)):.1f} puan)"
+            if (is_video and v_tel)
+            else ""
+        )
         c1 = (
-            f"Çok ölçekli adli analiz sonucunda incelenen {medya_etiket} üzerinde %{risk:.1f} birleşik risk skoru ile "
+            f"Çok ölçekli adli analiz sonucunda incelenen {medya_etiket} üzerinde %{risk:.1f} birleşik risk skoru{zamansal_ek} ile "
             f"yapay zekâ üretimi veya yüz manipülasyonu (deepfake) izleri tespit edilmiştir."
         )
     else:
+        zamansal_ek = (
+            f" (kareler arası sıçrama ΔRisk ort. {float(v_tel.get('delta_risk_ort', 0.0)):.1f} puan)"
+            if (is_video and v_tel)
+            else ""
+        )
         c1 = (
-            f"Çok ölçekli adli analiz sonucunda incelenen {medya_etiket} üzerinde %{risk:.1f} birleşik risk skoru hesaplanmış olup "
+            f"Çok ölçekli adli analiz sonucunda incelenen {medya_etiket} üzerinde %{risk:.1f} birleşik risk skoru{zamansal_ek} hesaplanmış olup "
             f"görüntü doğal kamera kaydı profiliyle tutarlı bulunmuştur."
         )
 
@@ -1465,7 +1487,7 @@ def _telemetri_json_olustur(ozet: Dict[str, Any]) -> Dict[str, Any]:
             "Dis_Referans_ViT": (
                 {"aktif": True, "skor_pct": ozet.get("external_vit_pct")}
                 if ozet.get("external_vit_active")
-                else {"aktif": False}
+                else {"aktif": False, "mod": BULUT_DIS_MODEL_ETIKET}
             ),
             "Sinyal_ve_Anatomi": {
                 "tam_sahne_pct": ozet.get("scene_score_pct"),
@@ -1485,6 +1507,8 @@ def _telemetri_json_olustur(ozet: Dict[str, Any]) -> Dict[str, Any]:
             "min_risk_pct": vt.get("min_risk_pct"),
             "kare_ortalamasi_risk_pct": vt.get("avg_risk_pct"),
             "maks_risk_pct": vt.get("max_risk_pct"),
+            "delta_risk_ort_puan": vt.get("delta_risk_ort"),
+            "delta_risk_maks_puan": vt.get("delta_risk_maks"),
             "zirve_kareler": vt.get("peak_frames"),
         }
     return telemetri
@@ -1676,7 +1700,7 @@ def model_bar_chart_html(
                 ),
             ]
         )
-    if (not yuz_var) and sahne_hibrit_aktif:
+    if sahne_hibrit_aktif:
         rows.append(
             (
                 "Özgün SahneHibritAg",
@@ -1702,7 +1726,7 @@ def model_bar_chart_html(
     parts = []
     for name, sub, active, pct in rows:
         if not active:
-            status_txt = "Çevrimdışı" if name.startswith("Dış") else "Yüz Yok"
+            status_txt = BULUT_DIS_MODEL_ETIKET if name.startswith("Dış") else "Yüz Yok"
             parts.append(
                 f"""
                 <div class="hbar-row">
@@ -1890,9 +1914,12 @@ def a4_rapor_html_uret(
     timeline_block = ""
     if is_video and len(frame_risks) > 1:
         tl_svg = video_timeline_svg(frame_risks, 0, light_mode=True)
+        tl_diffs = [abs(float(frame_risks[i]) - float(frame_risks[i - 1])) for i in range(1, len(frame_risks))]
+        tl_d_ort = float(np.mean(tl_diffs)) if tl_diffs else 0.0
+        tl_d_maks = float(max(tl_diffs)) if tl_diffs else 0.0
         timeline_block = f"""
         <div class="box">
-          <h3>Video Kare Risk Zaman Çizelgesi ({kare_sayisi} Kare | Min %{min(frame_risks):.1f} / Maks %{max(frame_risks):.1f})</h3>
+          <h3>Video Kare Risk Zaman Çizelgesi ({kare_sayisi} Kare | Min %{min(frame_risks):.1f} / Maks %{max(frame_risks):.1f} | ΔRisk Ort: {tl_d_ort:.1f} / Maks: {tl_d_maks:.1f})</h3>
           {tl_svg}
         </div>
         """
@@ -2005,7 +2032,7 @@ st.markdown(
           <span class="cyber-pill">HibritV2: {'Hazır' if hibrit_v2_hazir else 'Bekleniyor'}</span>
           <span class="cyber-pill">SahneHibritAg: {'Hazır' if sahne_hibrit_model is not None else 'Çevrimdışı'}</span>
           <span class="cyber-pill">4 Ana Model Hazır</span>
-          <span class="cyber-pill">Dış ViT: {'Aktif' if ai_pipe is not None else 'Çevrimdışı'}</span>
+          <span class="cyber-pill">Dış ViT: {'Aktif' if ai_pipe is not None else BULUT_DIS_MODEL_ETIKET}</span>
           <span class="cyber-pill">Gemini AI: {'Yapılandırıldı' if gemini_hazir else 'Yerel Sentez'}</span>
         </div>
       </div>
@@ -2020,19 +2047,24 @@ st.markdown(
 )
 
 # --- YAN MENÜ (SIDEBAR — TEMİZ KARTLAR) ---
+dis_vit_sb_satir = (
+    f"<li><b>Dış Referans ViT (Yüzlü %15, Yüzsüz %40):</b> <code>{GENEL_AI_MODEL}</code> (120 yüz testinde Q=95 %70,8, AUC 0,809, Q=40 %67,5).</li>"
+    if ai_pipe is not None
+    else f"<li><b>Dış Referans ViT:</b> {BULUT_DIS_MODEL_ETIKET} (%0 ağırlık — karar özgün yerel katmanlarla üretilir).</li>"
+)
 st.sidebar.markdown(
     f"""
     <div class="sb-card">
       <div class="sb-card-title">⚡ Sistem ve Donanım</div>
       <div><b>Aktif Donanım:</b> {html_lib.escape(donanim_kisa)}</div>
       <div><b>CiftDalliHibritAgV2 (Yüz):</b> {'Hazır (c23 & c40)' if hibrit_v2_hazir else 'Bekleniyor'}</div>
-      <div><b>SahneHibritAg (Yüzsüz):</b> {'Hazır' if sahne_hibrit_model is not None else 'Çevrimdışı'}</div>
+      <div><b>SahneHibritAg (Sahne/Arka Plan):</b> {'Hazır (Aktif)' if sahne_hibrit_model is not None else 'Çevrimdışı'}</div>
       <div><b>MediaPipe Pose/Hands:</b> {'Hazır' if (pose_lm or hand_lm) else 'Çevrimdışı (Nötr)'}</div>
-      <div><b>Dış ViT (Ateeqq):</b> {'Aktif' if ai_pipe is not None else 'Çevrimdışı'}</div>
+      <div><b>Dış ViT (Ateeqq):</b> {'Aktif' if ai_pipe is not None else BULUT_DIS_MODEL_ETIKET}</div>
       <div><b>Gemini Jüri Yorumu:</b> {'API Anahtarı Yüklü' if gemini_hazir else 'Yerel Akademik Motor'}</div>
     </div>
     <div class="sb-card">
-      <div class="sb-card-title">🎯 Yüz Modelleri (Yüzlü — %60)</div>
+      <div class="sb-card-title">🎯 Yüz Modelleri (Yüzlü — %60 / %78)</div>
       <ul>
         <li><b>Özgün CiftDalliHibritAgV2 (<code>v2_c23</code> &amp; <code>v2_c40</code>, 2,26 MB):</b><br/>
             %100 sıfırdan saf PyTorch: Sabit 5×5 SRM gürültü artığı + IBN + Coordinate Attention &amp; Luma/Kroma 2B FFT çapraz kapılı füzyon + Post-hoc Sıcaklık Kalibrasyonu (<code>T</code>).</li>
@@ -2045,10 +2077,10 @@ st.sidebar.markdown(
     <div class="sb-card">
       <div class="sb-card-title">🧩 Çok Ölçekli Karar Katmanları</div>
       <ul>
-        <li><b>Özgün SahneHibritAg (Yüzsüz — %60 / %100):</b> Sabit SRM+RGB + 2B FFT + Q=90 ELA Kapılı Dikkat Füzyonu (3,17 MB).</li>
-        <li><b>Tam Görsel / Sahne (Yüzlü — %15):</b> <code>ai_q95</code>/<code>ai_q40</code> + 2B FFT + ELA.</li>
-        <li><b>Dış Referans ViT (Yüzlü %15, Yüzsüz %40):</b> <code>{GENEL_AI_MODEL}</code> (120 yüz testinde Q=95 %70,8, AUC 0,809, Q=40 %67,5).</li>
-        <li><b>Anatomik Oran Kontrolü (%10, yüzsüzde yalnızca vücut/el tespit edilirse):</b> MediaPipe Pose &amp; Hands omuz/kalça/kol simetrisi ve el/parmak oranı.</li>
+        <li><b>Özgün SahneHibritAg (Yüzlü %22 / Yüzsüz %100):</b> Sabit SRM+RGB + 2B FFT + Q=90 ELA Kapılı Dikkat Füzyonu (3,17 MB) — hem yüzlü sahne-öncelikli hem yüzsüz karelerde arka plan katmanı.</li>
+        <li><b>Tam Görsel Sinyal Yedeği:</b> <code>ai_q95</code>/<code>ai_q40</code> + orijinal çözünürlükte 8×8 blok &amp; Q=90 ELA + 2B FFT.</li>
+        {dis_vit_sb_satir}
+        <li><b>Anatomik Oran Kontrolü (%10, yalnızca yüksek güvenli vücut/el tespit edilirse):</b> MediaPipe Pose &amp; Hands perspektif ve yumruk korumalı oran kontrolü.</li>
       </ul>
     </div>
     <div class="sb-warn">
@@ -2358,8 +2390,7 @@ if aktif_veri_kaynagi is not None:
 
                 sahne_hibrit_kareler: List[Optional[Dict[str, float]]] = []
                 for k_rec in kare_kayitlari:
-                    k_faces = k_rec.get("faces") or []
-                    if (not k_faces) and (sahne_hibrit_model is not None):
+                    if sahne_hibrit_model is not None:
                         sahne_hibrit_kareler.append(
                             sahne_hibrit_olasilik_ve_kapi(sahne_hibrit_model, k_rec["ham"])
                         )
@@ -2452,20 +2483,25 @@ if aktif_veri_kaynagi is not None:
                 max_face_count = max((int(k.get("face_count", 0)) for k in kare_kayitlari), default=0)
                 sahne_oncelikli = yuz_var and (kucuk_yuz_korumasi or yan_profil_korumasi or sahne_baskin_korumasi)
 
+                oncelikli_katman_etiket = (
+                    "Özgün SahneHibritAg ve Dış ViT katmanları"
+                    if dis_ai_aktif
+                    else ("Özgün SahneHibritAg (Sahne/Arka Plan) katmanı" if sahne_hibrit_aktif else "Tam Sahne sinyal katmanı")
+                )
                 low_res_uyari = (
                     f"Düşük çözünürlüklü yüz tespit edildi ({rep_fw}x{rep_fh} px); büyütme bozulmasına karşı "
-                    f"Tam Sahne ve Dış ViT katmanları önceliklendirildi."
+                    f"{oncelikli_katman_etiket} önceliklendirildi."
                     if kucuk_yuz_korumasi
                     else ""
                 )
                 profil_uyari = (
-                    f"Yan profil / açılı yüz tespit edildi (yaw={rep_yaw:.2f}); Tam Sahne ve Dış ViT katmanları önceliklendirildi."
+                    f"Yan profil / açılı yüz tespit edildi (yaw={rep_yaw:.2f}); {oncelikli_katman_etiket} önceliklendirildi."
                     if yan_profil_korumasi
                     else ""
                 )
                 sahne_baskin_uyari = (
                     f"Arka plan / sahne baskın (yüz alanı görselin %2'sinden küçük: %{rep_area_ratio*100:.2f}); "
-                    f"tam sahne analizi önceliklendirildi."
+                    f"{oncelikli_katman_etiket} önceliklendirildi."
                     if sahne_baskin_korumasi
                     else ""
                 )
@@ -2481,6 +2517,7 @@ if aktif_veri_kaynagi is not None:
                     yk = kare_yuz_agirlikli[idx_k]
                     s_val = float(tam_analizler[idx_k]["tam_gorsel_skoru"])
                     sh_k = sahne_hibrit_kareler[idx_k]
+                    etkin_s_k = float(sh_k["prob"]) if sh_k is not None else s_val
                     a_var_k = bool(
                         anatomi_analizler[idx_k].get(
                             "has_anatomy",
@@ -2501,27 +2538,27 @@ if aktif_veri_kaynagi is not None:
                         if k_oncelik:
                             if a_var_k:
                                 rk = (
-                                    0.20 * yk + 0.40 * s_val + 0.30 * v_val + 0.10 * a_val
+                                    0.20 * yk + 0.40 * etkin_s_k + 0.30 * v_val + 0.10 * a_val
                                     if v_val is not None
-                                    else 0.20 * yk + 0.70 * s_val + 0.10 * a_val
+                                    else 0.20 * yk + 0.70 * etkin_s_k + 0.10 * a_val
                                 )
                             else:
                                 rk = (
-                                    0.20 * yk + 0.45 * s_val + 0.35 * v_val
+                                    0.20 * yk + 0.45 * etkin_s_k + 0.35 * v_val
                                     if v_val is not None
-                                    else 0.25 * yk + 0.75 * s_val
+                                    else 0.25 * yk + 0.75 * etkin_s_k
                                 )
                         elif a_var_k:
                             rk = (
-                                0.60 * yk + 0.15 * s_val + 0.15 * v_val + 0.10 * a_val
+                                0.60 * yk + 0.15 * etkin_s_k + 0.15 * v_val + 0.10 * a_val
                                 if v_val is not None
-                                else 0.70 * yk + 0.20 * s_val + 0.10 * a_val
+                                else 0.70 * yk + 0.20 * etkin_s_k + 0.10 * a_val
                             )
                         else:
                             rk = (
-                                0.65 * yk + 0.18 * s_val + 0.17 * v_val
+                                0.65 * yk + 0.18 * etkin_s_k + 0.17 * v_val
                                 if v_val is not None
-                                else 0.78 * yk + 0.22 * s_val
+                                else 0.78 * yk + 0.22 * etkin_s_k
                             )
                     elif sh_k is not None:
                         sh_p = float(sh_k["prob"])
@@ -2550,7 +2587,9 @@ if aktif_veri_kaynagi is not None:
                             )
                     frame_risks_pct.append(round(rk * 100.0, 1))
 
-                # NİHAİ BİRLEŞİK KARAR FORMÜLÜ (has_anatomy=False ise anatomi ağırlığı %0 Pasif)
+                # NİHAİ BİRLEŞİK KARAR FORMÜLÜ (SahneHibritAg hem yüzlü hem yüzsüz sahnede aktif; has_anatomy=False -> %0 Pasif)
+                etkin_sahne_skoru = sahne_hibrit_skoru if sahne_hibrit_aktif else tam_gorsel_skoru
+                sahne_katman_etiket = "SahneHibritAg" if sahne_hibrit_aktif else "Sahne"
                 ana_ag = "%10 Ağırlık" if anatomi_vucut_el_var else "%0 (Pasif)"
                 if yuz_var:
                     if sahne_oncelikli:
@@ -2566,99 +2605,99 @@ if aktif_veri_kaynagi is not None:
                             if dis_ai_aktif:
                                 nihai_skor = (
                                     0.20 * yuz_skoru
-                                    + 0.40 * tam_gorsel_skoru
+                                    + 0.40 * etkin_sahne_skoru
                                     + 0.30 * ort_ai_dis
                                     + 0.10 * anatomi_skoru
                                 )
                                 formul_metin = (
                                     f"`Nihai ({sebep_str}) = 0.20×Yüz(%{yuz_skoru*100:.1f}) "
-                                    f"+ 0.40×Sahne(%{tam_gorsel_skoru*100:.1f}) + 0.30×DışViT(%{ort_ai_dis*100:.1f}) "
+                                    f"+ 0.40×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) + 0.30×DışViT(%{ort_ai_dis*100:.1f}) "
                                     f"+ 0.10×Anatomi(%{anatomi_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
                                 )
                                 yuz_ag, sahne_ag, dis_ag = (
                                     "%20 Ağırlık (Sahne Önc.)",
-                                    "%40 Ağırlık",
+                                    f"%40 ({sahne_katman_etiket})",
                                     "%30 Ağırlık",
                                 )
                             else:
                                 nihai_skor = (
-                                    0.20 * yuz_skoru + 0.70 * tam_gorsel_skoru + 0.10 * anatomi_skoru
+                                    0.20 * yuz_skoru + 0.70 * etkin_sahne_skoru + 0.10 * anatomi_skoru
                                 )
                                 formul_metin = (
                                     f"`Nihai ({sebep_str}) = 0.20×Yüz(%{yuz_skoru*100:.1f}) "
-                                    f"+ 0.70×Sahne(%{tam_gorsel_skoru*100:.1f}) + 0.10×Anatomi(%{anatomi_skoru*100:.1f}) "
+                                    f"+ 0.70×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) + 0.10×Anatomi(%{anatomi_skoru*100:.1f}) "
                                     f"= %{nihai_skor*100:.1f}`"
                                 )
                                 yuz_ag, sahne_ag, dis_ag = (
                                     "%20 Ağırlık (Sahne Önc.)",
-                                    "%70 Ağırlık",
-                                    "Çevrimdışı (%0)",
+                                    f"%70 ({sahne_katman_etiket})",
+                                    "Pasif (%0)",
                                 )
                         else:
                             if dis_ai_aktif:
                                 nihai_skor = (
-                                    0.20 * yuz_skoru + 0.45 * tam_gorsel_skoru + 0.35 * ort_ai_dis
+                                    0.20 * yuz_skoru + 0.45 * etkin_sahne_skoru + 0.35 * ort_ai_dis
                                 )
                                 formul_metin = (
                                     f"`Nihai ({sebep_str}) = 0.20×Yüz(%{yuz_skoru*100:.1f}) "
-                                    f"+ 0.45×Sahne(%{tam_gorsel_skoru*100:.1f}) + 0.35×DışViT(%{ort_ai_dis*100:.1f}) "
+                                    f"+ 0.45×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) + 0.35×DışViT(%{ort_ai_dis*100:.1f}) "
                                     f"= %{nihai_skor*100:.1f}`"
                                 )
                                 yuz_ag, sahne_ag, dis_ag = (
                                     "%20 Ağırlık (Sahne Önc.)",
-                                    "%45 Ağırlık",
+                                    f"%45 ({sahne_katman_etiket})",
                                     "%35 Ağırlık",
                                 )
                             else:
-                                nihai_skor = 0.25 * yuz_skoru + 0.75 * tam_gorsel_skoru
+                                nihai_skor = 0.25 * yuz_skoru + 0.75 * etkin_sahne_skoru
                                 formul_metin = (
                                     f"`Nihai ({sebep_str}) = 0.25×Yüz(%{yuz_skoru*100:.1f}) "
-                                    f"+ 0.75×Sahne(%{tam_gorsel_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
+                                    f"+ 0.75×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
                                 )
                                 yuz_ag, sahne_ag, dis_ag = (
                                     "%25 Ağırlık (Sahne Önc.)",
-                                    "%75 Ağırlık",
-                                    "Çevrimdışı (%0)",
+                                    f"%75 ({sahne_katman_etiket})",
+                                    "Pasif (%0)",
                                 )
                     elif anatomi_vucut_el_var:
                         if dis_ai_aktif:
                             nihai_skor = (
                                 0.60 * yuz_skoru
-                                + 0.15 * tam_gorsel_skoru
+                                + 0.15 * etkin_sahne_skoru
                                 + 0.15 * ort_ai_dis
                                 + 0.10 * anatomi_skoru
                             )
                             formul_metin = (
-                                f"`Nihai = 0.60×Yüz(%{yuz_skoru*100:.1f}) + 0.15×Sahne(%{tam_gorsel_skoru*100:.1f}) "
+                                f"`Nihai = 0.60×Yüz(%{yuz_skoru*100:.1f}) + 0.15×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
                                 f"+ 0.15×DışViT(%{ort_ai_dis*100:.1f}) + 0.10×Anatomi(%{anatomi_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
                             )
-                            yuz_ag, sahne_ag, dis_ag = "%60 Ağırlık", "%15 Ağırlık", "%15 Ağırlık"
+                            yuz_ag, sahne_ag, dis_ag = "%60 Ağırlık", f"%15 ({sahne_katman_etiket})", "%15 Ağırlık"
                         else:
                             nihai_skor = (
-                                0.70 * yuz_skoru + 0.20 * tam_gorsel_skoru + 0.10 * anatomi_skoru
+                                0.70 * yuz_skoru + 0.20 * etkin_sahne_skoru + 0.10 * anatomi_skoru
                             )
                             formul_metin = (
-                                f"`Nihai = 0.70×Yüz(%{yuz_skoru*100:.1f}) + 0.20×Sahne(%{tam_gorsel_skoru*100:.1f}) "
+                                f"`Nihai = 0.70×Yüz(%{yuz_skoru*100:.1f}) + 0.20×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
                                 f"+ 0.10×Anatomi(%{anatomi_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
                             )
-                            yuz_ag, sahne_ag, dis_ag = "%70 Ağırlık", "%20 Ağırlık", "Çevrimdışı (%0)"
+                            yuz_ag, sahne_ag, dis_ag = "%70 Ağırlık", f"%20 ({sahne_katman_etiket})", "Pasif (%0)"
                     else:
                         if dis_ai_aktif:
                             nihai_skor = (
-                                0.65 * yuz_skoru + 0.18 * tam_gorsel_skoru + 0.17 * ort_ai_dis
+                                0.65 * yuz_skoru + 0.18 * etkin_sahne_skoru + 0.17 * ort_ai_dis
                             )
                             formul_metin = (
-                                f"`Nihai = 0.65×Yüz(%{yuz_skoru*100:.1f}) + 0.18×Sahne(%{tam_gorsel_skoru*100:.1f}) "
+                                f"`Nihai = 0.65×Yüz(%{yuz_skoru*100:.1f}) + 0.18×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
                                 f"+ 0.17×DışViT(%{ort_ai_dis*100:.1f}) = %{nihai_skor*100:.1f}`"
                             )
-                            yuz_ag, sahne_ag, dis_ag = "%65 Ağırlık", "%18 Ağırlık", "%17 Ağırlık"
+                            yuz_ag, sahne_ag, dis_ag = "%65 Ağırlık", f"%18 ({sahne_katman_etiket})", "%17 Ağırlık"
                         else:
-                            nihai_skor = 0.78 * yuz_skoru + 0.22 * tam_gorsel_skoru
+                            nihai_skor = 0.78 * yuz_skoru + 0.22 * etkin_sahne_skoru
                             formul_metin = (
-                                f"`Nihai = 0.78×Yüz(%{yuz_skoru*100:.1f}) + 0.22×Sahne(%{tam_gorsel_skoru*100:.1f}) "
+                                f"`Nihai = 0.78×Yüz(%{yuz_skoru*100:.1f}) + 0.22×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
                                 f"= %{nihai_skor*100:.1f}`"
                             )
-                            yuz_ag, sahne_ag, dis_ag = "%78 Ağırlık", "%22 Ağırlık", "Çevrimdışı (%0)"
+                            yuz_ag, sahne_ag, dis_ag = "%78 Ağırlık", f"%22 ({sahne_katman_etiket})", "Pasif (%0)"
                 else:
                     if sahne_hibrit_aktif:
                         if anatomi_vucut_el_var:
@@ -2763,11 +2802,6 @@ if aktif_veri_kaynagi is not None:
                                 "Çevrimdışı (%0)",
                             )
 
-                etkin_sahne_skoru = (
-                    sahne_hibrit_skoru
-                    if ((not yuz_var) and sahne_hibrit_aktif)
-                    else tam_gorsel_skoru
-                )
                 ms_cekirdek_toplam = (
                     ms_yunet
                     + ms_4model_toplam
@@ -2807,7 +2841,7 @@ if aktif_veri_kaynagi is not None:
                             "external_vit_active": dis_ai_aktif,
                             "external_vit_pct": round(ort_ai_dis * 100.0, 1),
                             "scene_score_pct": round(etkin_sahne_skoru * 100.0, 1),
-                            "scene_hybrid_active": (not yuz_var) and sahne_hibrit_aktif,
+                            "scene_hybrid_active": sahne_hibrit_aktif,
                             "scene_hybrid_pct": round(sahne_hibrit_skoru * 100.0, 1),
                             "scene_hybrid_ms": round(ms_sahne_hibrit, 2),
                             "gate_srm_rgb_pct": round(ort_gate_srm_rgb * 100.0, 1),
@@ -2841,6 +2875,7 @@ if aktif_veri_kaynagi is not None:
                         st.session_state["kaydedilen_hashler"].add(veri_hash)
                     except Exception:
                         pass
+                gc.collect()
                 analiz_durum.update(
                     label="✅ Çok ölçekli adli analiz tamamlandı.",
                     state="complete",
@@ -2963,15 +2998,14 @@ if aktif_veri_kaynagi is not None:
                     unsafe_allow_html=True,
                 )
             with g_right:
-                chart_sub_txt = (
-                    "Özgün SahneHibritAg (Yüzsüz Arka Plan) + Dış Referans ViT"
-                    if ((not yuz_var) and sahne_hibrit_aktif)
-                    else (
-                        "Özgün CiftDalliHibritAgV2 (SRM+IBN + 2B FFT) + 4 MobileNetV3 + Dış ViT"
-                        if (yuz_var and hibrit_v2_aktif)
-                        else "4 MobileNetV3-Small Çekirdek Modeli + Dış Referans ViT"
-                    )
-                )
+                dis_ek = " + Dış ViT" if dis_ai_aktif else ""
+                if (not yuz_var) and sahne_hibrit_aktif:
+                    chart_sub_txt = f"Özgün SahneHibritAg (Yüzsüz Arka Plan){dis_ek}"
+                elif yuz_var and hibrit_v2_aktif:
+                    sh_ek = " + SahneHibritAg" if sahne_hibrit_aktif else ""
+                    chart_sub_txt = f"Özgün CiftDalliHibritAgV2 (SRM+IBN + 2B FFT) + 4 MobileNetV3{sh_ek}{dis_ek}"
+                else:
+                    chart_sub_txt = f"4 MobileNetV3-Small Çekirdek Modeli{dis_ek}"
                 st.markdown(
                     f"""
                     <div class="chart-card">
@@ -3019,7 +3053,7 @@ if aktif_veri_kaynagi is not None:
                           <div class="chart-sub">Seçili kare (K{sec_tam+1}) mavi dikey çizgi ile vurgulanır</div>
                         </div>
                         <span class="pill-tag pill-neutral">
-                          Min: %{min(frame_risks_pct):.1f} • Ort: %{np.mean(frame_risks_pct):.1f} • Maks: %{max(frame_risks_pct):.1f}
+                          Min: %{min(frame_risks_pct):.1f} • Ort: %{np.mean(frame_risks_pct):.1f} • Maks: %{max(frame_risks_pct):.1f} • ΔRisk Ort: {video_hibrit['delta_risk_ort']:.1f} / Maks: {video_hibrit['delta_risk_maks']:.1f}
                         </span>
                       </div>
                       {video_timeline_svg(frame_risks_pct, selected_idx=sec_tam, light_mode=False)}
@@ -3428,9 +3462,11 @@ if aktif_veri_kaynagi is not None:
                         )
                         st.caption(
                             "Yüz tespit edilemediği için ağırlık Tam Görsel ve Dış ViT katmanlarına aktarıldı."
+                            if dis_ai_aktif
+                            else "Yüz tespit edilemediği için ağırlık Özgün SahneHibritAg ve yerel sahne katmanına aktarıldı."
                         )
                 with mcols[1]:
-                    if (not yuz_var) and sahne_hibrit_aktif:
+                    if sahne_hibrit_aktif:
                         st.metric(
                             f"2. Özgün SahneHibritAg ({sahne_ag})",
                             f"%{sahne_hibrit_skoru * 100:.1f}",
@@ -3439,7 +3475,7 @@ if aktif_veri_kaynagi is not None:
                         )
                         st.caption(
                             f"Süre: {ms_sahne_hibrit:.1f} ms | SRM+RGB: %{ort_gate_srm_rgb*100:.1f} | "
-                            f"2B FFT+ELA: %{ort_gate_sinyal*100:.1f}"
+                            f"2B FFT+ELA: %{ort_gate_sinyal*100:.1f} | Tam ELA: {ort_tam_ela:.2f}"
                         )
                     else:
                         st.metric(
@@ -3464,11 +3500,11 @@ if aktif_veri_kaynagi is not None:
                     else:
                         st.metric(
                             "3. Dış Referans Model",
-                            "Çevrimdışı",
-                            "Yerel modellerle devam",
+                            "Pasif",
+                            BULUT_DIS_MODEL_ETIKET,
                             delta_color="off",
                         )
-                        st.caption("Ağırlık diğer yerel katmanlara aktarıldı.")
+                        st.caption("Bulut (~1 GB RAM) koruması: Ağırlık özgün yerel katmanlara aktarıldı.")
                 with mcols[3]:
                     if anatomi_vucut_el_var:
                         st.metric(
@@ -3517,7 +3553,7 @@ if aktif_veri_kaynagi is not None:
                 dis_vit_hiz_html = (
                     f"Dış Referans ViT: <b>{ms_ai_dis:.2f} ms</b> &nbsp;|&nbsp;"
                     if dis_ai_aktif
-                    else "Dış Referans ViT: <b>Çevrimdışı</b> &nbsp;|&nbsp;"
+                    else f"Dış Referans ViT: <b>{BULUT_DIS_MODEL_ETIKET}</b> &nbsp;|&nbsp;"
                 )
                 st.markdown(
                     f"""<div class="hiz-kutu">
@@ -3710,10 +3746,32 @@ with st.expander("📊 Canlı Sergi Test İstatistikleri — Anonim Analiz Günl
             "yalnızca anonim skorlar (`yuz_skoru`, `tam_gorsel_skoru`, `anatomi_skoru`, `nihai_karar`) ve milisaniye işlem süresi (`islem_suresi_ms`) saklanır."
         )
     with bas_col2:
-        if st.button("🗑️ Test Geçmişini Sıfırla", width="stretch", disabled=(istat["toplam"] == 0)):
+        admin_pin = _admin_pin_al()
+        yerel_ortam = _yerel_ortam_mi()
+        if admin_pin:
+            girilen_pin = st.text_input(
+                "Yönetici PIN",
+                type="password",
+                key="admin_pin_giris",
+                placeholder="Sıfırlama için PIN",
+                label_visibility="collapsed",
+            )
+            sifirla_yetkili = bool(girilen_pin == admin_pin)
+        else:
+            sifirla_yetkili = yerel_ortam
+
+        if st.button(
+            "🗑️ Test Geçmişini Sıfırla",
+            width="stretch",
+            disabled=(istat["toplam"] == 0 or not sifirla_yetkili),
+        ):
             analiz_kayitlarini_sifirla()
             st.session_state["kaydedilen_hashler"] = set()
             st.rerun()
+        if not admin_pin and not yerel_ortam:
+            st.caption("🔒 Bulut ortamında geçmiş sıfırlama için ADMIN_PIN gereklidir.")
+        elif admin_pin and not sifirla_yetkili:
+            st.caption("🔒 Sıfırlama için geçerli ADMIN_PIN girin.")
     if istat["toplam"] == 0:
         st.info(
             "Henüz kaydedilmiş canlı sergi analizi bulunmuyor. Bir görsel yüklediğinizde veya örnek seçtiğinizde anonim istatistikler burada görüntülenecektir."

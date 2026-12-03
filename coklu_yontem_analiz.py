@@ -1,9 +1,10 @@
-r"""Frekans (2B FFT), Hata Seviyesi Analizi (ELA) ve Coklu XAI (Grad-CAM, Grad-CAM++, Saliency, Occlusion) nicel + gorsel analizi."""
-import csv, glob, os, cv2, numpy as np, torch
+r"""Frekans (2B FFT), Hata Seviyesi Analizi (ELA) ve Coklu XAI (Grad-CAM, Grad-CAM++, Saliency, Occlusion) nicel + gorsel analizi.
+Streamlit Community Cloud (~1 GB RAM) uyumlulugu icin agir HuggingFace Transformers / CLIP model yuklemeleri tamamen devre disidir (Bulut Hafif Modu: Pasif)."""
+import csv, gc, glob, os, cv2, numpy as np, torch
 from ortak import KOK, MEAN, MODEL_DIR, SONUC, STD, model_olustur, seed_ayarla
 
 cihaz = 'cuda' if torch.cuda.is_available() else 'cpu'
-os.makedirs(os.path.join(SONUC, 'gradcam'), exist_ok=True)
+BULUT_HAFIF_MOD_DURUM = "Bulut Hafif Modu: Pasif"
 
 
 def model_yukle(k, seed=42):
@@ -23,8 +24,43 @@ MASKE_TUM_AC = (RR >= 4) & (RR <= 112)
 
 
 def fft_ve_ela_hesapla(img_bgr):
-    # 1) 2B FFT log-genlik spektrumu
-    gri = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    # 1) ELA (JPEG Q=90 yeniden sikistirma) ve 8x8 blok izi:
+    #    Orijinal cozunurlukteki kare uzerinde (224x224'e kucultmeden ONCE) hesaplanir;
+    #    boylece ozgun 8x8 JPEG DCT blok izgarasi yeniden boyutlandirma ile bozulmaz.
+    h0, w0 = img_bgr.shape[:2]
+    ok, buf = cv2.imencode('.jpg', img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    jpg90 = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    ela_ham = np.abs(img_bgr.astype(np.float32) - jpg90.astype(np.float32)).mean(axis=2)
+    ela_ort = float(ela_ham.mean())
+    ela_harita = (
+        ela_ham
+        if (h0 == 224 and w0 == 224)
+        else cv2.resize(ela_ham, (224, 224), interpolation=cv2.INTER_AREA)
+    )
+    ela_orta_oran = float(ela_harita[36:188, 36:188].sum() / (ela_harita.sum() + 1e-8) * 100.0)
+
+    # 8x8 blok sinirindaki gradyan / blok ici gradyan orani (orijinal cozunurlukte)
+    if h0 >= 16 and w0 >= 16:
+        yatay_fark = np.abs(np.diff(img_bgr.astype(np.float32), axis=1)).mean(axis=(0, 2))
+        dikey_fark = np.abs(np.diff(img_bgr.astype(np.float32), axis=0)).mean(axis=(1, 2))
+        sinir_x = [i for i in range(7, w0 - 1, 8)]
+        ic_x = [i for i in range(w0 - 1) if (i % 8) != 7]
+        sinir_y = [i for i in range(7, h0 - 1, 8)]
+        ic_y = [i for i in range(h0 - 1) if (i % 8) != 7]
+        blok_orani = float(
+            (yatay_fark[sinir_x].mean() + dikey_fark[sinir_y].mean())
+            / (yatay_fark[ic_x].mean() + dikey_fark[ic_y].mean() + 1e-8)
+        )
+    else:
+        blok_orani = 1.0
+
+    # 2) 2B FFT log-genlik spektrumu (224x224 Hanning penceresiyle)
+    img_224 = (
+        img_bgr
+        if (h0 == 224 and w0 == 224)
+        else cv2.resize(img_bgr, (224, 224), interpolation=cv2.INTER_AREA)
+    )
+    gri = cv2.cvtColor(img_224, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
     gri = (gri - gri.mean()) * PENCERE
     fshift = np.fft.fftshift(np.fft.fft2(gri))
     log_mag = np.log1p(np.abs(fshift)).astype(np.float32)
@@ -38,22 +74,6 @@ def fft_ve_ela_hesapla(img_bgr):
     radyal_adet = np.maximum(np.bincount(r_int.ravel(), minlength=112)[:100], 1)
     radyal_profil = radyal_toplam / radyal_adet
 
-    # 2) ELA (JPEG Q=90 yeniden sikistirma mutlak farki)
-    ok, buf = cv2.imencode('.jpg', img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-    jpg90 = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-    ela_harita = np.abs(img_bgr.astype(np.float32) - jpg90.astype(np.float32)).mean(axis=2)
-    ela_ort = float(ela_harita.mean())
-    ela_orta_oran = float(ela_harita[36:188, 36:188].sum() / (ela_harita.sum() + 1e-8) * 100.0)
-
-    # 8x8 blok sinirindaki gradyan / blok ici gradyan orani (sikistirma blok izi)
-    yatay_fark = np.abs(np.diff(img_bgr.astype(np.float32), axis=1)).mean(axis=(0, 2))
-    dikey_fark = np.abs(np.diff(img_bgr.astype(np.float32), axis=0)).mean(axis=(1, 2))
-    sinir_idx = [i for i in range(7, 223, 8)]
-    ic_idx = [i for i in range(223) if (i % 8) != 7]
-    blok_orani = float(
-        (yatay_fark[sinir_idx].mean() + dikey_fark[sinir_idx].mean())
-        / (yatay_fark[ic_idx].mean() + dikey_fark[ic_idx].mean() + 1e-8)
-    )
     return log_mag, radyal_profil, ela_harita, yf_oran, of_oran, ela_ort, ela_orta_oran, blok_orani
 
 
@@ -103,6 +123,8 @@ def xai_grad_haritalari(model, img_bgr, hedef):
 
     p_hedef = torch.softmax(out.detach(), 1)[0, hedef].item()
     p_fake = torch.softmax(out.detach(), 1)[0, 1].item()
+    del x, out, a, g, act, grad
+    gc.collect()
     return cam_gc_224, cam_gcpp_224, sal_224, p_hedef, p_fake
 
 
@@ -113,6 +135,7 @@ def xai_occlusion_haritasi(model, img_bgr, hedef, yama=32, adim=16):
     x0 = torch.from_numpy(np.ascontiguousarray(norm_img)).unsqueeze(0).to(model_cihaz)
     with torch.no_grad():
         p0 = torch.softmax(model(x0), 1)[0, hedef].item()
+    del x0
 
     konumlar = []
     yamali_liste = []
@@ -123,9 +146,16 @@ def xai_occlusion_haritasi(model, img_bgr, hedef, yama=32, adim=16):
             yamali_liste.append(kopya)
             konumlar.append((y, x))
 
-    batch = torch.from_numpy(np.stack(yamali_liste, axis=0)).to(model_cihaz)
+    # Bulut (~1 GB RAM) uyumlulugu icin 32'li parcalar halinde cikarim + gc.collect()
+    p_parcalar = []
     with torch.no_grad():
-        p_yamali = torch.softmax(model(batch), 1)[:, hedef].cpu().numpy()
+        for i in range(0, len(yamali_liste), 32):
+            parca = torch.from_numpy(np.stack(yamali_liste[i:i + 32], axis=0)).to(model_cihaz)
+            p_parcalar.append(torch.softmax(model(parca), 1)[:, hedef].cpu().numpy())
+            del parca
+    p_yamali = np.concatenate(p_parcalar, axis=0)
+    del yamali_liste, p_parcalar
+    gc.collect()
 
     dusus = np.maximum(0.0, p0 - p_yamali)
     occ_harita = np.zeros((224, 224), dtype=np.float32)
@@ -146,6 +176,7 @@ def isi_bindir(img_bgr, harita):
 
 
 if __name__ == '__main__':
+    os.makedirs(os.path.join(SONUC, 'gradcam'), exist_ok=True)
     seed_ayarla(42)
     print('=== 1) FREKANS (2B FFT) VE ELA ANALIZI BASLIYOR ===')
     fe_satirlar = [[
