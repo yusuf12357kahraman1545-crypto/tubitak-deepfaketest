@@ -543,25 +543,81 @@ st.markdown(
         overflow-wrap: anywhere !important;
         color: #f8fafc !important;
     }
+    [data-testid="stMetricDelta"] {
+        background: rgba(30, 41, 59, 0.88) !important;
+        border: 1px solid rgba(148, 163, 184, 0.25) !important;
+        border-radius: 8px !important;
+        padding: 3px 8px !important;
+        margin-top: 4px !important;
+        height: auto !important;
+        max-width: 100% !important;
+        display: inline-flex !important;
+        align-items: center !important;
+    }
     [data-testid="stMetricDelta"],
     [data-testid="stMetricDelta"] > div,
     [data-testid="stMetricDelta"] * {
         white-space: normal !important;
         overflow: visible !important;
         text-overflow: unset !important;
-        overflow-wrap: anywhere !important;
-        line-height: 1.2 !important;
-        font-size: 0.76rem !important;
+        overflow-wrap: break-word !important;
+        word-break: normal !important;
+        line-height: 1.25 !important;
+        font-size: 0.72rem !important;
+    }
+    [data-testid="stSelectbox"] label,
+    [data-testid="stSelectbox"] label p,
+    [data-testid="stWidgetLabel"] p {
+        color: #e2e8f0 !important;
     }
     [data-testid="stFileUploader"] section {
         background: #0f172a !important;
         border: 1.5px dashed #334155 !important;
         border-radius: 14px !important;
+        color: #e2e8f0 !important;
+    }
+    [data-testid="stFileUploader"] section small,
+    [data-testid="stFileUploader"] section span,
+    [data-testid="stFileUploaderDropzoneInstructions"] * {
+        color: #cbd5e1 !important;
+    }
+    [data-testid="stFileUploader"] button,
+    [data-testid="stBaseButton-secondary"],
+    button[kind="secondary"] {
+        background: #1e293b !important;
+        color: #f8fafc !important;
+        border: 1px solid #475569 !important;
+        border-radius: 8px !important;
+    }
+    [data-testid="stFileUploader"] button:hover,
+    [data-testid="stBaseButton-secondary"]:hover,
+    button[kind="secondary"]:hover {
+        background: #334155 !important;
+        color: #ffffff !important;
+        border-color: #38bdf8 !important;
     }
     [data-testid="stExpander"] {
         background: #0f172a !important;
         border: 1px solid #24324c !important;
         border-radius: 14px !important;
+    }
+    [data-testid="stExpander"] summary,
+    [data-testid="stExpander"] summary:hover,
+    [data-testid="stExpander"] summary:focus {
+        background: #131c31 !important;
+        color: #f1f5f9 !important;
+        border-radius: 12px !important;
+    }
+    [data-testid="stExpander"] summary p,
+    [data-testid="stExpander"] summary span,
+    [data-testid="stExpander"] summary svg {
+        color: #f1f5f9 !important;
+        fill: #f1f5f9 !important;
+    }
+    [data-testid="stRadio"] label,
+    [data-testid="stRadio"] label p,
+    [data-testid="stRadio"] [data-testid="stMarkdownContainer"] p {
+        color: #e2e8f0 !important;
     }
     code,
     .stApp code,
@@ -803,7 +859,7 @@ def _guvenli_anatomi_analiz(img_bgr: np.ndarray) -> Dict[str, Any]:
             "pose_bulundu": False,
             "el_sayisi": 0,
             "ms_anatomi": 0.0,
-            "durum": "%0,0 / Tespit Yok (Pasif)",
+            "durum": "%0.0 / Tespit Yok (Pasif)",
             "detaylar": ["MediaPipe anatomi katmanı bu ortamda pasif (%0 ağırlık)."],
             "cizim_rgb": cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB),
         }
@@ -957,6 +1013,14 @@ def yuzleri_tespit_et_ve_sure(img_bgr, marj=1.3, boyut=224, max_faces=MAX_YUZ_SA
     if not gecerli_yuzler:
         return [], (time.perf_counter() - t0) * 1000.0, bos_meta
 
+    # Baskın Ana Yüz Filtresi: Ana yüzün alanının %15'inden küçük ikincil yüzler
+    # (sohbet/reklam ekran görüntüsündeki profil baloncukları, küçük köşe avatarları) elenir.
+    en_buyuk_alan = max(float(y["area_px"]) for y in gecerli_yuzler)
+    baskin_yuzler = [y for y in gecerli_yuzler if float(y["area_px"]) >= 0.15 * en_buyuk_alan]
+    baloncuk_elenen = len(gecerli_yuzler) - len(baskin_yuzler)
+    if baskin_yuzler:
+        gecerli_yuzler = baskin_yuzler
+
     toplam_alan = sum(float(y["area_px"]) for y in gecerli_yuzler)
     face_area_ratio = min(1.0, toplam_alan / float(max(w * h, 1)))
     toplam_gecerli = len(gecerli_yuzler)
@@ -969,6 +1033,7 @@ def yuzleri_tespit_et_ve_sure(img_bgr, marj=1.3, boyut=224, max_faces=MAX_YUZ_SA
     meta = {
         "face_count": toplam_gecerli,
         "face_area_ratio": round(float(face_area_ratio), 5),
+        "filtered_small_faces": baloncuk_elenen,
     }
     return secilenler, (time.perf_counter() - t0) * 1000.0, meta
 
@@ -1344,6 +1409,14 @@ def _yerel_uzman_yorumu(ozet: Dict[str, Any]) -> str:
             f"belirli karelerde (maksimum %{float(v_tel.get('max_risk_pct', risk)):.1f} risk; ≥%75 zirve oranı "
             f"%{float(v_tel.get('ai_peak_frames_ratio_pct', 0.0)):.1f}) yapay zekâ ile birleştirme, geçiş veya oynama yapıldığı görülmektedir."
         )
+    elif ozet.get("is_anatomy_hybrid"):
+        ana_pct_c1 = float(ozet.get("anatomy_score_pct", 0.0))
+        c1 = (
+            f"İncelenen {medya_etiket} üzerinde yüz ve sahne katmanları doğal kamera profiline yakın skorlar üretse de "
+            f"MediaPipe üst gövde/anatomi katmanında yüksek oran ve doku anomalisi (%{ana_pct_c1:.1f}) tespit edildiğinden "
+            f"adaptif bölgesel füzyon devreye alınmış ve %{risk:.1f} birleşik risk skoru ile kısmi/bölgesel yapay zekâ "
+            f"manipülasyonu (inpainting veya vücut oran düzenlemesi) şüphesi belirlenmiştir."
+        )
     elif sahte_mi:
         zamansal_ek = (
             f" (kareler arası sıçrama ΔRisk ort. {float(v_tel.get('delta_risk_ort', 0.0)):.1f} / maks. {float(v_tel.get('delta_risk_maks', 0.0)):.1f} puan)"
@@ -1375,6 +1448,12 @@ def _yerel_uzman_yorumu(ozet: Dict[str, Any]) -> str:
             if (c23 + c40) >= (ai95 + ai40)
             else "2. Katman (sıfırdan üretken AI yüz)"
         )
+        if ozet["is_fake"] and not ozet.get("is_anatomy_hybrid"):
+            karar_son_ek = f"olasılıkları vermiş ve kararda {baskin} sinyali belirleyici olmuştur."
+            karar_son_ek_4 = f"olasılıkları üretmiş; karar ağırlığında {baskin} sinyali belirleyici olmuştur."
+        else:
+            karar_son_ek = "olasılıkları vermiş olup yüz katmanları düşük sahtecilik olasılığıyla doğal yüz profili göstermiştir."
+            karar_son_ek_4 = "olasılıkları üretmiş olup yüz katmanları doğal yüz profili göstermiştir."
         if ozet.get("face_hybrid_v2_active"):
             v2_23 = float(ozet.get("v2_c23_pct", 0.0))
             v2_40 = float(ozet.get("v2_c40_pct", 0.0))
@@ -1385,12 +1464,12 @@ def _yerel_uzman_yorumu(ozet: Dict[str, Any]) -> str:
                 f"Özgün CiftDalliHibritAgV2 yüz uzmanımız v2_c23=%{v2_23:.1f} ve v2_c40=%{v2_40:.1f} "
                 f"(SRM+RGB kapısı %{v2_gsrm:.1f}, 2B FFT kapısı %{v2_gfft:.1f}, kalibrasyon T={v2_t:.2f}) "
                 f"üretirken dört MobileNetV3-Small modelimiz c23=%{c23:.1f}, c40=%{c40:.1f}, ai_q95=%{ai95:.1f}, ai_q40=%{ai40:.1f} "
-                f"olasılıkları vermiş ve kararda {baskin} sinyali belirleyici olmuştur."
+                f"{karar_son_ek}"
             )
         else:
             c2 = (
                 f"Dört ana MobileNetV3-Small modelimiz c23=%{c23:.1f}, c40=%{c40:.1f}, ai_q95=%{ai95:.1f} ve ai_q40=%{ai40:.1f} "
-                f"olasılıkları üretmiş; karar ağırlığında {baskin} sinyali belirleyici olmuştur."
+                f"{karar_son_ek_4}"
             )
     elif ozet.get("scene_hybrid_active"):
         sh_pct = float(ozet.get("scene_hybrid_pct", 0.0))
@@ -1409,10 +1488,15 @@ def _yerel_uzman_yorumu(ozet: Dict[str, Any]) -> str:
         )
 
     ana_var = bool(ozet.get("anatomy_detected", False))
+    ana_pct = float(ozet.get("anatomy_score_pct", 0.0))
     ana_not = (
-        f"MediaPipe insan vücudu/eli tespit ettiğinden anatomik anomali skoru (%{float(ozet.get('anatomy_score_pct', 0.0)):.1f}) denkleme dahil edilmiştir."
+        (
+            f"MediaPipe insan vücudu/üst gövde tespit ettiğinden yüksek anatomik oran/doku anomalisi (%{ana_pct:.1f}) saptanarak denkleme dahil edilmiştir."
+            if ana_pct >= 50.0
+            else f"MediaPipe insan vücudu/üst gövde tespit ettiğinden anatomik anomali skoru (%{ana_pct:.1f}) denkleme dahil edilmiştir."
+        )
         if ana_var
-        else "MediaPipe yüksek güvenli (≥0.75) insan gövdesi veya eli tespit etmediğinden anatomi katmanı pasif (%0 ağırlık) tutulmuştur."
+        else "MediaPipe geçerli (≥0.50) insan gövdesi veya eli tespit etmediğinden anatomi katmanı pasif (%0 ağırlık) tutulmuştur."
     )
     c3 = (
         f"Sinyal katmanında 2B FFT yüksek frekans enerjisi %{float(ozet.get('fft_hf_pct', 0.0)):.1f} ve "
@@ -1493,7 +1577,7 @@ def _telemetri_json_olustur(ozet: Dict[str, Any]) -> Dict[str, Any]:
                 "tam_sahne_pct": ozet.get("scene_score_pct"),
                 "fft_yuksek_frekans_pct": ozet.get("fft_hf_pct"),
                 "ela_ortalama": ozet.get("ela_mean"),
-                "anatomi_durumu": "Aktif" if ana_var else "%0,0 / Tespit Yok (Pasif)",
+                "anatomi_durumu": "Aktif" if ana_var else "%0.0 / Tespit Yok (Pasif)",
                 "anatomi_skor_pct": ozet.get("anatomy_score_pct") if ana_var else 0.0,
             },
         },
@@ -1610,6 +1694,96 @@ def gemini_uzman_yorumu_uret(ozet: Dict[str, Any]) -> Dict[str, Any]:
         "text": yerel_metin,
         "ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
+
+
+def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
+    """0 MB ek yerel RAM harcayarak Gemini Multimodal API üzerinden yeni nesil difüzyon
+    (Flux/Midjourney) ve bölgesel AI düzenleme izlerini (plastik cilt, yapay ışık,
+    orantısız vücut/el, arka plan tutarsızlığı) inceler. API anahtarı yoksa veya hata olursa None döner."""
+    api_key = _gemini_api_key_al()
+    if not api_key or img_bgr is None or img_bgr.size == 0:
+        return None
+    t0 = time.perf_counter()
+
+    # Bant genişliği ve hız için en uzun kenarı 768 px'e küçültüp JPEG baytlarına çevir
+    h, w = img_bgr.shape[:2]
+    max_dim = max(h, w)
+    if max_dim > 768:
+        olcek = 768.0 / float(max_dim)
+        kucuk = cv2.resize(img_bgr, (max(1, int(w * olcek)), max(1, int(h * olcek))), interpolation=cv2.INTER_AREA)
+    else:
+        kucuk = img_bgr
+    ok, buf = cv2.imencode(".jpg", kucuk, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    if not ok:
+        return None
+    jpeg_bytes = bytes(buf)
+
+    sistem_istemi = (
+        "Sen adli görüntü analizi yapan bir yapay zekâ tespit uzmanısın. Verilen görseli özellikle "
+        "yeni nesil difüzyon modelleri (Flux, Midjourney, SDXL) veya bölgesel AI düzenleme/inpainting "
+        "açısından incele: aşırı pürüzsüz/plastik cilt dokusu, yapay stüdyo ışığı, orantısız vücut/göğüs/el "
+        "anatomisi, fermuar/takı/arka plan tutarsızlığı veya AI influencer reklam ekran görüntüsü izleri. "
+        "SADECE geçerli bir JSON nesnesi döndür (markdown veya ek açıklama yok): "
+        '{"ai_risk_pct": <0-100 arasi sayi>, "bulgular": ["kisa bulgu 1", "kisa bulgu 2"], "ozet": "1 cumle Turkce adli ozet"}'
+    )
+    sonuc_kutu: Dict[str, Any] = {}
+
+    def _cagri() -> None:
+        try:
+            from google import genai
+            from google.genai import types
+
+            client = genai.Client(api_key=api_key)
+        except Exception:
+            return
+        img_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
+        for model_adi in GEMINI_MODELS + ("gemini-2.5-flash",):
+            if _GEMINI_ATLA.get(model_adi, 0.0) > time.time():
+                continue
+            try:
+                resp = client.models.generate_content(
+                    model=model_adi,
+                    contents=[sistem_istemi, img_part],
+                    config=types.GenerateContentConfig(
+                        temperature=0.1,
+                        max_output_tokens=260,
+                        response_mime_type="application/json",
+                    ),
+                )
+                ham = (getattr(resp, "text", None) or "").strip()
+                if not ham:
+                    continue
+                bas = ham.find("{")
+                son = ham.rfind("}")
+                if bas == -1 or son == -1:
+                    continue
+                veri = json.loads(ham[bas : son + 1])
+                risk_val = float(np.clip(float(veri.get("ai_risk_pct", 0.0)), 0.0, 100.0))
+                bulgular = [str(b).strip() for b in (veri.get("bulgular") or []) if str(b).strip()][:4]
+                ozet_txt = str(veri.get("ozet") or "").strip()
+                sonuc_kutu["data"] = {
+                    "ai_risk_pct": round(risk_val, 1),
+                    "prob": round(risk_val / 100.0, 4),
+                    "bulgular": bulgular,
+                    "ozet": ozet_txt,
+                    "model": model_adi,
+                    "ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                }
+                return
+            except Exception as hata:
+                mesaj = str(hata)
+                GEMINI_SON_HATA[f"vis:{model_adi}"] = mesaj.replace(api_key, "***")[:200]
+                if any(k in mesaj for k in ("429", "503", "too_many_requests", "service_unavailable", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
+                    _GEMINI_ATLA[model_adi] = time.time() + 600.0
+                continue
+
+    try:
+        t = threading.Thread(target=_cagri, daemon=True)
+        t.start()
+        t.join(timeout=GEMINI_TIMEOUT_SN)
+    except Exception:
+        pass
+    return sonuc_kutu.get("data")
 
 
 # --- SAF SVG / HTML İNTERAKTİF GRAFİK BİLEŞENLERİ ---
@@ -2005,7 +2179,7 @@ def a4_rapor_html_uret(
       <div class="img-card"><img src="{gradcam_uri}" alt="Grad-CAM"/><strong>Grad-CAM / Sahne</strong></div>
       <div class="img-card"><img src="{ela_uri}" alt="ELA"/><strong>ELA (Q=90)</strong></div>
       <div class="img-card"><img src="{fft_uri}" alt="2B FFT"/><strong>2B FFT Spektrumu</strong></div>
-      <div class="img-card"><img src="{anatomy_uri}" alt="Anatomi"/><strong>MediaPipe Anatomi ({f'%{anatomi_skoru*100:.1f}' if anatomi_aktif else '%0,0 / Tespit Yok (Pasif)'})</strong></div>
+      <div class="img-card"><img src="{anatomy_uri}" alt="Anatomi"/><strong>MediaPipe Anatomi ({f'%{anatomi_skoru*100:.1f}' if anatomi_aktif else '%0.0 / Tespit Yok (Pasif)'})</strong></div>
     </div>
   </div>
 
@@ -2811,8 +2985,64 @@ if aktif_veri_kaynagi is not None:
                     + ms_mediapipe
                     + ms_ai_dis
                 )
+                # 5) GEMINI MULTİMODAL GÖRSEL ADLİ İNCELEME (0 MB yerel RAM — OOD Flux/Midjourney desteği)
+                if "gemini_gorsel_cache" not in st.session_state:
+                    st.session_state["gemini_gorsel_cache"] = {}
+                if veri_hash not in st.session_state["gemini_gorsel_cache"]:
+                    hedef_g_kare = tam_kareler[0] if tam_kareler else None
+                    st.session_state["gemini_gorsel_cache"][veri_hash] = (
+                        gemini_gorsel_adli_analiz(hedef_g_kare) if hedef_g_kare is not None else None
+                    )
+                gemini_gorsel = st.session_state["gemini_gorsel_cache"].get(veri_hash)
+                gemini_gorsel_aktif = gemini_gorsel is not None
+                gemini_gorsel_skor = float(gemini_gorsel["prob"]) if gemini_gorsel_aktif else 0.0
+
                 video_hibrit = _video_hibrit_manipulasyon_hesapla(frame_risks_pct, is_video)
-                hibrit_manipulasyon = bool(video_hibrit["is_hybrid"])
+                anatomi_kismi_manipulasyon = bool(
+                    anatomi_vucut_el_var
+                    and (anatomi_skoru >= 0.55)
+                    and (not video_hibrit["is_hybrid"])
+                    and (nihai_skor < 0.50)
+                )
+                gemini_ood_tetiklendi = bool(
+                    gemini_gorsel_aktif
+                    and (gemini_gorsel_skor >= 0.65)
+                    and (not video_hibrit["is_hybrid"])
+                    and (not anatomi_kismi_manipulasyon)
+                    and (nihai_skor < 0.50)
+                )
+                if anatomi_kismi_manipulasyon:
+                    baz_skor = nihai_skor
+                    if gemini_gorsel_aktif and gemini_gorsel_skor >= 0.55:
+                        nihai_skor = float(
+                            np.clip(
+                                max(baz_skor, 0.20 * baz_skor + 0.50 * anatomi_skoru + 0.30 * gemini_gorsel_skor),
+                                0.0,
+                                1.0,
+                            )
+                        )
+                        formul_metin = (
+                            f"`Adaptif Bölgesel Füzyon = 0.20×Temel(%{baz_skor*100:.1f}) "
+                            f"+ 0.50×Anatomi(%{anatomi_skoru*100:.1f}) + 0.30×GeminiGörsel(%{gemini_gorsel_skor*100:.1f}) = %{nihai_skor*100:.1f}`"
+                        )
+                    else:
+                        nihai_skor = float(
+                            np.clip(max(baz_skor, 0.30 * baz_skor + 0.70 * anatomi_skoru), 0.0, 1.0)
+                        )
+                        formul_metin = (
+                            f"`Adaptif Bölgesel Füzyon = 0.30×Temel(%{baz_skor*100:.1f}) "
+                            f"+ 0.70×Anatomi(%{anatomi_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
+                        )
+                elif gemini_ood_tetiklendi:
+                    baz_skor = nihai_skor
+                    nihai_skor = float(
+                        np.clip(max(baz_skor, 0.35 * baz_skor + 0.65 * gemini_gorsel_skor), 0.0, 1.0)
+                    )
+                    formul_metin = (
+                        f"`Adaptif Difüzyon Füzyonu = 0.35×Temel(%{baz_skor*100:.1f}) "
+                        f"+ 0.65×GeminiGörsel(%{gemini_gorsel_skor*100:.1f}) = %{nihai_skor*100:.1f}`"
+                    )
+                hibrit_manipulasyon = bool(video_hibrit["is_hybrid"] or anatomi_kismi_manipulasyon)
                 sahte_mi = bool(hibrit_manipulasyon or (nihai_skor >= 0.50))
 
                 # GEMINI AI / YEREL AKADEMİK JÜRİ YORUMU (Oturum hash önbellekli)
@@ -2824,7 +3054,8 @@ if aktif_veri_kaynagi is not None:
                             "is_video": is_video,
                             "total_frames_scanned": len(kare_kayitlari),
                             "is_fake": sahte_mi,
-                            "is_hybrid_video": hibrit_manipulasyon,
+                            "is_hybrid_video": bool(video_hibrit["is_hybrid"]),
+                            "is_anatomy_hybrid": anatomi_kismi_manipulasyon,
                             "video_telemetry": video_hibrit,
                             "risk_score_pct": round(nihai_skor * 100.0, 1),
                             "has_face": yuz_var,
@@ -2883,7 +3114,17 @@ if aktif_veri_kaynagi is not None:
                 )
 
             # --- 1) EN TEPE: TEK BAKIŞTA NİHAİ SONUÇ KARTI (3 DURUMLU: GERÇEK / KISMİ HİBRİT / SAHTE) ---
-            if hibrit_manipulasyon:
+            if anatomi_kismi_manipulasyon:
+                v_banner_cls = "verdict-hybrid"
+                v_baslik_txt = "⚠️ KISMİ / BÖLGESEL ANATOMİK MANİPÜLASYON TESPİT EDİLDİ"
+                v_alt_txt = (
+                    f"Yüz ve arka plan katmanları doğal kamera profili gösterse de üst gövde/anatomi analizinde "
+                    f"yüksek oran ve doku anomalisi (%{anatomi_skoru*100:.1f}) saptanmıştır; görüntüde bölgesel "
+                    f"yapay zekâ düzenlemesi (inpainting / vücut oran manipülasyonu) şüphesi bulunmaktadır."
+                )
+                guven_yuzde = anatomi_skoru * 100.0
+                v_stat_lbl = "Anatomik Anomali"
+            elif hibrit_manipulasyon:
                 v_banner_cls = "verdict-hybrid"
                 v_baslik_txt = "⚠️ KISMİ / HİBRİT MANİPÜLASYON TESPİT EDİLDİ"
                 v_alt_txt = (
@@ -2980,21 +3221,16 @@ if aktif_veri_kaynagi is not None:
                     if hibrit_manipulasyon
                     else ("Yüksek Risk (≥%50)" if sahte_mi else "Düşük Risk (<%50)")
                 )
+                gauge_svg_html = risk_gauge_svg(
+                    nihai_skor * 100.0, sahte_mi, light_mode=False, is_hybrid=hibrit_manipulasyon
+                )
                 st.markdown(
-                    f"""
-                    <div class="chart-card">
-                      <div class="chart-head">
-                        <div>
-                          <div class="chart-title">🎯 Birleşik Risk Göstergesi</div>
-                          <div class="chart-sub">Kalibre çok ölçekli karar skoru (%50 eşiği)</div>
-                        </div>
-                        <span class="pill-tag {g_pill_cls}">
-                          {g_pill_txt}
-                        </span>
-                      </div>
-                      {risk_gauge_svg(nihai_skor * 100.0, sahte_mi, light_mode=False, is_hybrid=hibrit_manipulasyon)}
-                    </div>
-                    """,
+                    f'<div class="chart-card">'
+                    f'<div class="chart-head"><div>'
+                    f'<div class="chart-title">🎯 Birleşik Risk Göstergesi</div>'
+                    f'<div class="chart-sub">Kalibre çok ölçekli karar skoru (%50 eşiği)</div>'
+                    f'</div><span class="pill-tag {g_pill_cls}">{g_pill_txt}</span></div>'
+                    f'{gauge_svg_html}</div>',
                     unsafe_allow_html=True,
                 )
             with g_right:
@@ -3467,8 +3703,9 @@ if aktif_veri_kaynagi is not None:
                         )
                 with mcols[1]:
                     if sahne_hibrit_aktif:
+                        sahne_ag_temiz = sahne_ag.replace(" (SahneHibritAg)", " Ağırlık")
                         st.metric(
-                            f"2. Özgün SahneHibritAg ({sahne_ag})",
+                            f"2. Özgün SahneHibritAg ({sahne_ag_temiz})",
                             f"%{sahne_hibrit_skoru * 100:.1f}",
                             "Yüksek İz (≥%50)" if sahne_hibrit_skoru >= 0.5 else "Doğal Sahne (<%50)",
                             delta_color="inverse" if sahne_hibrit_skoru >= 0.5 else "off",
@@ -3489,7 +3726,19 @@ if aktif_veri_kaynagi is not None:
                             f"2B FFT YF: %{ort_tam_yf:.1f} | ELA: {ort_tam_ela:.2f}"
                         )
                 with mcols[2]:
-                    if dis_ai_aktif:
+                    if gemini_gorsel_aktif:
+                        st.metric(
+                            "3. Gemini Görsel Adli (0 MB RAM)",
+                            f"%{gemini_gorsel_skor * 100:.1f}",
+                            "Yüksek AI İzi (≥%50)" if gemini_gorsel_skor >= 0.5 else "Doğal Görünüm (<%50)",
+                            delta_color="inverse" if gemini_gorsel_skor >= 0.5 else "off",
+                        )
+                        g_bulgu_str = " • ".join(gemini_gorsel.get("bulgular") or [])[:120]
+                        st.caption(
+                            f"`{gemini_gorsel['model']}` ({gemini_gorsel['ms']:.0f} ms)"
+                            + (f" | {g_bulgu_str}" if g_bulgu_str else "")
+                        )
+                    elif dis_ai_aktif:
                         st.metric(
                             f"3. Dış Referans Model ({dis_ag})",
                             f"%{ort_ai_dis * 100:.1f}",
@@ -3510,7 +3759,7 @@ if aktif_veri_kaynagi is not None:
                         st.metric(
                             f"4. Anatomik Anomali ({ana_ag})",
                             f"%{anatomi_skoru * 100:.1f}",
-                            "Aktif Gövde/El Oranı",
+                            "Yüksek Anomali (≥%50)" if anatomi_skoru >= 0.5 else "Aktif Gövde/El Oranı",
                             delta_color="inverse" if anatomi_skoru >= 0.5 else "off",
                         )
                         st.caption(
@@ -3522,11 +3771,11 @@ if aktif_veri_kaynagi is not None:
                     else:
                         st.metric(
                             f"4. Anatomik Anomali ({ana_ag})",
-                            "%0,0",
-                            "%0,0 / Tespit Yok (Pasif)",
+                            "%0.0",
+                            "Tespit Yok (Pasif)",
                             delta_color="off",
                         )
-                        st.caption("%0,0 / Tespit Yok (Pasif)")
+                        st.caption("Geçerli gövde/el bulunamadı (%0 ağırlık)")
                 with mcols[4]:
                     st.metric(
                         "5. Nihai Birleşik Karar Skoru",
@@ -3611,7 +3860,7 @@ if aktif_veri_kaynagi is not None:
                         caption=(
                             f"Anomali: %{a_analiz['anatomi_skoru']*100:.1f} ({a_analiz['ms_anatomi']:.1f} ms)"
                             if k_ana_aktif
-                            else "%0,0 / Tespit Yok (Pasif)"
+                            else "%0.0 / Tespit Yok (Pasif)"
                         ),
                     )
                     for d_satir in a_analiz["detaylar"]:
