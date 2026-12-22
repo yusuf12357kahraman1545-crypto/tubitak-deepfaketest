@@ -77,14 +77,13 @@ GEMINI_MODELS = (
     "gemini-3.1-flash-lite",
 )
 GEMINI_VISION_MODELS = (
+    "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-3.8-flash",
-    "gemini-4-hydrogen",
 )
 GEMINI_TIMEOUT_SN = 9.0
-GEMINI_VISION_TIMEOUT_SN = 22.0
+GEMINI_VISION_TIMEOUT_SN = 20.0
 _GEMINI_ATLA: Dict[str, float] = {}
 GEMINI_SON_HATA: Dict[str, str] = {}
 DESTEKLENEN_GORSEL_UZANTILARI = {".jpg", ".jpeg", ".png", ".webp"}
@@ -1722,129 +1721,132 @@ def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
         return None
     t0 = time.perf_counter()
 
-    # Bant genişliği ve hız için en uzun kenarı 768 px'e küçültüp JPEG baytlarına çevir
+    # Bant genişliği ve hız için en uzun kenarı 512 px'e küçültüp JPEG baytlarına çevir
     h, w = img_bgr.shape[:2]
     max_dim = max(h, w)
-    if max_dim > 768:
-        olcek = 768.0 / float(max_dim)
+    if max_dim > 512:
+        olcek = 512.0 / float(max_dim)
         kucuk = cv2.resize(img_bgr, (max(1, int(w * olcek)), max(1, int(h * olcek))), interpolation=cv2.INTER_AREA)
     else:
         kucuk = img_bgr
-    ok, buf = cv2.imencode(".jpg", kucuk, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    ok, buf = cv2.imencode(".jpg", kucuk, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
     if not ok:
         return None
     jpeg_bytes = bytes(buf)
 
     sistem_istemi = (
-        "Sen adli görüntü analizi yapan bir yapay zekâ tespit uzmanısın. Verilen görseli hem "
-        "yeni nesil difüzyon modelleriyle üretilmiş gerçekçi AI selfie/portreler (Flux, Midjourney, SDXL, "
-        "Imagen, GPT-Image) hem de bölgesel AI düzenleme/inpainting açısından dikkatle incele:\n"
-        "1. Arka plandaki poster, yazı, forma ismi, logo ve etiketlerde bozuk, ters, anlamsız veya tutarsız harfler.\n"
-        "2. Cilt dokusu: aşırı pürüzsüz/plastik yüzey, yapay düşük-ışık gölgelendirmesi veya doğal gözenek/gürültü eksikliği.\n"
-        "3. Saç tellerinin arka planla erimesi, göz bebeği/ışık yansıması (catchlight) asimetrisi.\n"
-        "4. Mobilya, raf, bitki, figür, fermuar, takı ve arka plan nesnelerinde fizik/geometri tutarsızlığı.\n"
-        "5. Orantısız vücut/el anatomisi, yapay stüdyo ışığı veya AI influencer reklam ekran görüntüsü izleri.\n"
-        "Kalibrasyon rehberi: gerçek doğal kamera fotoğrafı -> 5-35 arası; şüpheli ama belirsiz -> 36-60; "
-        "belirgin AI üretimi veya düzenleme izi (özellikle bozuk yazı/poster + sentetik doku birlikteyse) -> 65-98.\n"
-        "SADECE geçerli bir JSON nesnesi döndür (markdown veya ek açıklama yok): "
-        '{"ai_risk_pct": <0-100 arasi sayi>, "bulgular": ["kisa bulgu 1", "kisa bulgu 2"], "ozet": "1 cumle Turkce adli ozet"}'
+        "Adli görüntü uzmanısın. Görseli yeni nesil AI selfie/portre (Flux, Midjourney, SDXL, Imagen, GPT-Image) "
+        "ve bölgesel düzenleme açısından incele: 1) Arka plan poster/yazı/forma/logolarda bozuk, ters veya anlamsız harfler; "
+        "2) Aşırı pürüzsüz/plastik cilt veya yapay düşük-ışık gölgelendirme; "
+        "3) Saç-arka plan erimesi, göz yansıması asimetrisi; "
+        "4) Raf/mobilya/bitki/el/vücut geometrisi ve anatomik tutarsızlıklar. "
+        "Kalibrasyon: doğal kamera fotoğrafı -> 5-35; belirsiz -> 36-60; belirgin AI/düzenleme -> 65-98. "
+        "SADECE geçerli JSON döndür: "
+        '{"ai_risk_pct": <0-100 sayi>, "bulgular": ["kisa bulgu 1", "kisa bulgu 2"], "ozet": "1 cumle Turkce ozet"}'
     )
-    sonuc_kutu: Dict[str, Any] = {}
-    son_hata_kutu: Dict[str, str] = {"msg": ""}
+    aday_modeller = [m for m in GEMINI_VISION_MODELS if _GEMINI_ATLA.get(m, 0.0) <= time.time()]
+    if not aday_modeller:
+        aday_modeller = list(GEMINI_VISION_MODELS)
 
-    def _cagri() -> None:
-        try:
-            from google import genai
-            from google.genai import types
+    try:
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+        from google import genai
+        from google.genai import types
 
-            try:
-                client = genai.Client(
-                    api_key=api_key,
-                    http_options=types.HttpOptions(timeout=15000),
-                )
-            except Exception:
-                client = genai.Client(api_key=api_key)
-        except Exception as init_err:
-            son_hata_kutu["msg"] = f"init:{str(init_err).replace(api_key, '***')[:120]}"
-            return
+        client = genai.Client(api_key=api_key)
         img_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
-        for model_adi in GEMINI_VISION_MODELS:
-            if _GEMINI_ATLA.get(model_adi, 0.0) > time.time():
-                continue
+    except Exception as init_err:
+        GEMINI_SON_HATA["vis_last"] = f"init:{str(init_err).replace(api_key, '***')[:120]}"
+        return None
+
+    def _tek_model(model_adi: str) -> Tuple[str, Optional[Dict[str, Any]], str]:
+        try:
+            cfg_kwargs: Dict[str, Any] = {
+                "temperature": 0.1,
+                "max_output_tokens": 512,
+                "response_mime_type": "application/json",
+            }
             try:
-                cfg_kwargs: Dict[str, Any] = {
-                    "temperature": 0.1,
-                    "max_output_tokens": 1024,
-                    "response_mime_type": "application/json",
-                }
-                try:
-                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
-                    gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
-                except Exception:
+                cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
+            except Exception:
+                cfg_kwargs.pop("thinking_config", None)
+                gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
+            try:
+                resp = client.models.generate_content(
+                    model=model_adi,
+                    contents=[sistem_istemi, img_part],
+                    config=gen_cfg,
+                )
+            except Exception as first_err:
+                if "thinking" in str(first_err).lower() and "thinking_config" in cfg_kwargs:
                     cfg_kwargs.pop("thinking_config", None)
-                    gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
-                try:
                     resp = client.models.generate_content(
                         model=model_adi,
                         contents=[sistem_istemi, img_part],
-                        config=gen_cfg,
+                        config=types.GenerateContentConfig(**cfg_kwargs),
                     )
-                except Exception as first_err:
-                    if "thinking" in str(first_err).lower() and "thinking_config" in cfg_kwargs:
-                        cfg_kwargs.pop("thinking_config", None)
-                        resp = client.models.generate_content(
-                            model=model_adi,
-                            contents=[sistem_istemi, img_part],
-                            config=types.GenerateContentConfig(**cfg_kwargs),
-                        )
-                    else:
-                        raise
-                ham = (getattr(resp, "text", None) or "").strip()
-                if not ham:
-                    son_hata_kutu["msg"] = f"{model_adi}:bos_yanit"
-                    continue
-                if ham.startswith("```"):
-                    ham = ham.strip("`").strip()
-                    if ham.lower().startswith("json"):
-                        ham = ham[4:].strip()
-                bas = ham.find("{")
-                son = ham.rfind("}")
-                if bas == -1 or son == -1 or son <= bas:
-                    son_hata_kutu["msg"] = f"{model_adi}:json_yok({ham[:60]})"
-                    continue
-                veri = json.loads(ham[bas : son + 1])
-                risk_val = float(np.clip(float(veri.get("ai_risk_pct", 0.0)), 0.0, 100.0))
-                bulgular = [str(b).strip() for b in (veri.get("bulgular") or []) if str(b).strip()][:4]
-                ozet_txt = str(veri.get("ozet") or "").strip()
-                sonuc_kutu["data"] = {
+                else:
+                    raise
+            ham = (getattr(resp, "text", None) or "").strip()
+            if not ham:
+                return model_adi, None, f"{model_adi}:bos_yanit"
+            if ham.startswith("```"):
+                ham = ham.strip("`").strip()
+                if ham.lower().startswith("json"):
+                    ham = ham[4:].strip()
+            bas = ham.find("{")
+            son = ham.rfind("}")
+            if bas == -1 or son == -1 or son <= bas:
+                return model_adi, None, f"{model_adi}:json_yok"
+            veri = json.loads(ham[bas : son + 1])
+            risk_val = float(np.clip(float(veri.get("ai_risk_pct", 0.0)), 0.0, 100.0))
+            bulgular = [str(b).strip() for b in (veri.get("bulgular") or []) if str(b).strip()][:4]
+            ozet_txt = str(veri.get("ozet") or "").strip()
+            return (
+                model_adi,
+                {
                     "ai_risk_pct": round(risk_val, 1),
                     "prob": round(risk_val / 100.0, 4),
                     "bulgular": bulgular,
                     "ozet": ozet_txt,
                     "model": model_adi,
                     "ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                }
-                GEMINI_SON_HATA.pop("vis_last", None)
-                return
-            except Exception as hata:
-                mesaj = str(hata).replace(api_key, "***")[:200]
-                GEMINI_SON_HATA[f"vis:{model_adi}"] = mesaj
-                son_hata_kutu["msg"] = f"{model_adi}:{mesaj[:120]}"
-                if any(k in mesaj for k in ("429", "503", "too_many_requests", "service_unavailable", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
-                    _GEMINI_ATLA[model_adi] = time.time() + 600.0
-                continue
+                },
+                "",
+            )
+        except Exception as hata:
+            mesaj = str(hata).replace(api_key, "***")
+            GEMINI_SON_HATA[f"vis:{model_adi}"] = mesaj[:200]
+            if any(k in mesaj for k in ("429", "503", "too_many_requests", "service_unavailable", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
+                _GEMINI_ATLA[model_adi] = time.time() + 600.0
+            kisa = mesaj.splitlines()[0][:40]
+            return model_adi, None, f"{model_adi}:{kisa}"
 
+    hatalar: List[str] = []
+    executor = ThreadPoolExecutor(max_workers=len(aday_modeller))
     try:
-        t = threading.Thread(target=_cagri, daemon=True)
-        t.start()
-        t.join(timeout=GEMINI_VISION_TIMEOUT_SN)
-        if t.is_alive() and not son_hata_kutu["msg"]:
-            son_hata_kutu["msg"] = f"timeout_{GEMINI_VISION_TIMEOUT_SN:.0f}s"
-    except Exception as th_err:
-        son_hata_kutu["msg"] = f"thread:{str(th_err).replace(api_key, '***')[:100]}"
-    if "data" not in sonuc_kutu and son_hata_kutu["msg"]:
-        GEMINI_SON_HATA["vis_last"] = son_hata_kutu["msg"]
-    return sonuc_kutu.get("data")
+        futures = {executor.submit(_tek_model, m): m for m in aday_modeller}
+        for fut in as_completed(futures, timeout=GEMINI_VISION_TIMEOUT_SN):
+            try:
+                _m, sonuc, err_txt = fut.result()
+            except Exception as f_err:
+                m_adi = futures[fut]
+                err_txt = f"{m_adi}:{str(f_err).replace(api_key, '***')[:40]}"
+                sonuc = None
+            if sonuc is not None:
+                GEMINI_SON_HATA.pop("vis_last", None)
+                return sonuc
+            if err_txt:
+                hatalar.append(err_txt)
+    except FuturesTimeoutError:
+        hatalar.append(f"timeout_{GEMINI_VISION_TIMEOUT_SN:.0f}s")
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+    if hatalar:
+        GEMINI_SON_HATA["vis_last"] = " | ".join(hatalar)[:180]
+    return None
 
 
 # --- SAF SVG / HTML İNTERAKTİF GRAFİK BİLEŞENLERİ ---
