@@ -84,7 +84,7 @@ GEMINI_VISION_MODELS = (
     "gemini-4-hydrogen",
 )
 GEMINI_TIMEOUT_SN = 9.0
-GEMINI_VISION_TIMEOUT_SN = 16.0
+GEMINI_VISION_TIMEOUT_SN = 22.0
 _GEMINI_ATLA: Dict[str, float] = {}
 GEMINI_SON_HATA: Dict[str, str] = {}
 DESTEKLENEN_GORSEL_UZANTILARI = {".jpg", ".jpeg", ".png", ".webp"}
@@ -1760,7 +1760,7 @@ def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
             try:
                 client = genai.Client(
                     api_key=api_key,
-                    http_options=types.HttpOptions(timeout=7500),
+                    http_options=types.HttpOptions(timeout=15000),
                 )
             except Exception:
                 client = genai.Client(api_key=api_key)
