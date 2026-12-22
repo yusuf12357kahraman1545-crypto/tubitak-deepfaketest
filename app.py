@@ -77,11 +77,12 @@ GEMINI_MODELS = (
     "gemini-3.1-flash-lite",
 )
 GEMINI_VISION_MODELS = (
-    "gemini-2.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 )
+GEMINI_VISION_PREFERRED = {"gemini-2.5-flash", "gemini-3.8-flash"}
 GEMINI_TIMEOUT_SN = 9.0
 GEMINI_VISION_TIMEOUT_SN = 20.0
 _GEMINI_ATLA: Dict[str, float] = {}
@@ -1721,15 +1722,15 @@ def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
         return None
     t0 = time.perf_counter()
 
-    # Bant genişliği ve hız için en uzun kenarı 512 px'e küçültüp JPEG baytlarına çevir
+    # Bant genişliği ve hız için en uzun kenarı 768 px'e küçültüp JPEG baytlarına çevir
     h, w = img_bgr.shape[:2]
     max_dim = max(h, w)
-    if max_dim > 512:
-        olcek = 512.0 / float(max_dim)
+    if max_dim > 768:
+        olcek = 768.0 / float(max_dim)
         kucuk = cv2.resize(img_bgr, (max(1, int(w * olcek)), max(1, int(h * olcek))), interpolation=cv2.INTER_AREA)
     else:
         kucuk = img_bgr
-    ok, buf = cv2.imencode(".jpg", kucuk, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+    ok, buf = cv2.imencode(".jpg", kucuk, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
     if not ok:
         return None
     jpeg_bytes = bytes(buf)
@@ -1824,23 +1825,53 @@ def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
             return model_adi, None, f"{model_adi}:{kisa}"
 
     hatalar: List[str] = []
+    yedek_sonuc: Optional[Dict[str, Any]] = None
+    ilk_yedek_zamani: Optional[float] = None
     executor = ThreadPoolExecutor(max_workers=len(aday_modeller))
     try:
-        futures = {executor.submit(_tek_model, m): m for m in aday_modeller}
-        for fut in as_completed(futures, timeout=GEMINI_VISION_TIMEOUT_SN):
+        pending = {executor.submit(_tek_model, m): m for m in aday_modeller}
+        while pending:
+            simdi = time.perf_counter()
+            if yedek_sonuc is not None and ilk_yedek_zamani is not None:
+                kalan = max(0.0, 3.5 - (simdi - ilk_yedek_zamani))
+                kalan_toplam = max(0.0, GEMINI_VISION_TIMEOUT_SN - (simdi - t0))
+                bekle = min(kalan, kalan_toplam)
+                if bekle <= 0.0:
+                    GEMINI_SON_HATA.pop("vis_last", None)
+                    return yedek_sonuc
+                # Yalnızca güçlü modellerin hâlâ çalışıp çalışmadığını kontrol et
+                guclu_var = any(m in GEMINI_VISION_PREFERRED for m in pending.values())
+                if not guclu_var:
+                    GEMINI_SON_HATA.pop("vis_last", None)
+                    return yedek_sonuc
+            else:
+                bekle = max(0.1, GEMINI_VISION_TIMEOUT_SN - (simdi - t0))
             try:
-                _m, sonuc, err_txt = fut.result()
+                tamam_olan = next(iter(as_completed(list(pending.keys()), timeout=bekle)))
+            except FuturesTimeoutError:
+                if yedek_sonuc is not None:
+                    GEMINI_SON_HATA.pop("vis_last", None)
+                    return yedek_sonuc
+                hatalar.append(f"timeout_{GEMINI_VISION_TIMEOUT_SN:.0f}s")
+                break
+            m_adi = pending.pop(tamam_olan)
+            try:
+                _m, sonuc, err_txt = tamam_olan.result()
             except Exception as f_err:
-                m_adi = futures[fut]
                 err_txt = f"{m_adi}:{str(f_err).replace(api_key, '***')[:40]}"
                 sonuc = None
             if sonuc is not None:
-                GEMINI_SON_HATA.pop("vis_last", None)
-                return sonuc
-            if err_txt:
+                if m_adi in GEMINI_VISION_PREFERRED:
+                    GEMINI_SON_HATA.pop("vis_last", None)
+                    return sonuc
+                if yedek_sonuc is None:
+                    yedek_sonuc = sonuc
+                    ilk_yedek_zamani = time.perf_counter()
+            elif err_txt:
                 hatalar.append(err_txt)
-    except FuturesTimeoutError:
-        hatalar.append(f"timeout_{GEMINI_VISION_TIMEOUT_SN:.0f}s")
+        if yedek_sonuc is not None:
+            GEMINI_SON_HATA.pop("vis_last", None)
+            return yedek_sonuc
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
@@ -3074,6 +3105,14 @@ if aktif_veri_kaynagi is not None:
                     and (not anatomi_kismi_manipulasyon)
                     and (nihai_skor < 0.50)
                 )
+                gemini_supheli = bool(
+                    gemini_gorsel_aktif
+                    and (0.40 <= gemini_gorsel_skor < 0.60)
+                    and (not video_hibrit["is_hybrid"])
+                    and (not anatomi_kismi_manipulasyon)
+                    and (nihai_skor < 0.50)
+                )
+                baz_skor = nihai_skor
                 if anatomi_kismi_manipulasyon:
                     baz_skor = nihai_skor
                     if gemini_gorsel_aktif and gemini_gorsel_skor >= 0.55:
@@ -3104,6 +3143,15 @@ if aktif_veri_kaynagi is not None:
                     formul_metin = (
                         f"`Adaptif Difüzyon Füzyonu = 0.20×Temel(%{baz_skor*100:.1f}) "
                         f"+ 0.80×GeminiGörsel(%{gemini_gorsel_skor*100:.1f}) = %{nihai_skor*100:.1f}`"
+                    )
+                elif gemini_supheli:
+                    baz_skor = nihai_skor
+                    nihai_skor = float(
+                        np.clip(max(baz_skor, 0.45 * baz_skor + 0.55 * gemini_gorsel_skor), 0.0, 1.0)
+                    )
+                    formul_metin = (
+                        f"`Adaptif Sınır-Bölge Füzyonu = 0.45×Temel(%{baz_skor*100:.1f}) "
+                        f"+ 0.55×GeminiGörsel(%{gemini_gorsel_skor*100:.1f}) = %{nihai_skor*100:.1f}`"
                     )
                 hibrit_manipulasyon = bool(video_hibrit["is_hybrid"] or anatomi_kismi_manipulasyon)
                 sahte_mi = bool(hibrit_manipulasyon or (nihai_skor >= 0.50))
@@ -3205,6 +3253,16 @@ if aktif_veri_kaynagi is not None:
                 v_alt_txt = "Modellerimiz bu görüntüde yapay zekâ üretimi veya yüz değiştirme (deepfake) izleri belirledi."
                 guven_yuzde = nihai_skor * 100.0
                 v_stat_lbl = "Sahtelik Olasılığı"
+            elif gemini_supheli:
+                v_banner_cls = "verdict-hybrid"
+                v_baslik_txt = "⚠️ SONUÇ: ŞÜPHELİ / SINIR BÖLGE (AI Filtre veya Yeni Nesil Difüzyon Olasılığı)"
+                v_alt_txt = (
+                    f"Yerel modeller düşük risk (%{baz_skor*100:.1f}) verse de Gemini görsel adli incelemesi "
+                    f"şüpheli yapay zekâ / filtre izleri (%{gemini_gorsel_skor*100:.1f}) tespit etti; "
+                    f"görüntünün manuel olarak incelenmesi önerilir."
+                )
+                guven_yuzde = nihai_skor * 100.0
+                v_stat_lbl = "Birleşik Şüphe Skoru"
             else:
                 v_banner_cls = "verdict-real"
                 v_baslik_txt = "✅ SONUÇ: BU GÖRÜNTÜ GERÇEK (Doğal Kamera Kaydı)"
