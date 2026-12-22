@@ -76,7 +76,15 @@ GEMINI_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
 )
+GEMINI_VISION_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+)
 GEMINI_TIMEOUT_SN = 9.0
+GEMINI_VISION_TIMEOUT_SN = 16.0
 _GEMINI_ATLA: Dict[str, float] = {}
 GEMINI_SON_HATA: Dict[str, str] = {}
 DESTEKLENEN_GORSEL_UZANTILARI = {".jpg", ".jpeg", ".png", ".webp"}
@@ -1573,6 +1581,15 @@ def _telemetri_json_olustur(ozet: Dict[str, Any]) -> Dict[str, Any]:
                 if ozet.get("external_vit_active")
                 else {"aktif": False, "mod": BULUT_DIS_MODEL_ETIKET}
             ),
+            "Gemini_Gorsel_Adli": (
+                {
+                    "aktif": True,
+                    "skor_pct": ozet.get("gemini_visual_pct"),
+                    "bulgular": ozet.get("gemini_visual_findings") or [],
+                }
+                if ozet.get("gemini_visual_active")
+                else {"aktif": False}
+            ),
             "Sinyal_ve_Anatomi": {
                 "tam_sahne_pct": ozet.get("scene_score_pct"),
                 "fft_yuksek_frekans_pct": ozet.get("fft_hf_pct"),
@@ -1719,43 +1736,81 @@ def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
     jpeg_bytes = bytes(buf)
 
     sistem_istemi = (
-        "Sen adli görüntü analizi yapan bir yapay zekâ tespit uzmanısın. Verilen görseli özellikle "
-        "yeni nesil difüzyon modelleri (Flux, Midjourney, SDXL) veya bölgesel AI düzenleme/inpainting "
-        "açısından incele: aşırı pürüzsüz/plastik cilt dokusu, yapay stüdyo ışığı, orantısız vücut/göğüs/el "
-        "anatomisi, fermuar/takı/arka plan tutarsızlığı veya AI influencer reklam ekran görüntüsü izleri. "
+        "Sen adli görüntü analizi yapan bir yapay zekâ tespit uzmanısın. Verilen görseli hem "
+        "yeni nesil difüzyon modelleriyle üretilmiş gerçekçi AI selfie/portreler (Flux, Midjourney, SDXL, "
+        "Imagen, GPT-Image) hem de bölgesel AI düzenleme/inpainting açısından dikkatle incele:\n"
+        "1. Arka plandaki poster, yazı, forma ismi, logo ve etiketlerde bozuk, ters, anlamsız veya tutarsız harfler.\n"
+        "2. Cilt dokusu: aşırı pürüzsüz/plastik yüzey, yapay düşük-ışık gölgelendirmesi veya doğal gözenek/gürültü eksikliği.\n"
+        "3. Saç tellerinin arka planla erimesi, göz bebeği/ışık yansıması (catchlight) asimetrisi.\n"
+        "4. Mobilya, raf, bitki, figür, fermuar, takı ve arka plan nesnelerinde fizik/geometri tutarsızlığı.\n"
+        "5. Orantısız vücut/el anatomisi, yapay stüdyo ışığı veya AI influencer reklam ekran görüntüsü izleri.\n"
+        "Kalibrasyon rehberi: gerçek doğal kamera fotoğrafı -> 5-35 arası; şüpheli ama belirsiz -> 36-60; "
+        "belirgin AI üretimi veya düzenleme izi (özellikle bozuk yazı/poster + sentetik doku birlikteyse) -> 65-98.\n"
         "SADECE geçerli bir JSON nesnesi döndür (markdown veya ek açıklama yok): "
         '{"ai_risk_pct": <0-100 arasi sayi>, "bulgular": ["kisa bulgu 1", "kisa bulgu 2"], "ozet": "1 cumle Turkce adli ozet"}'
     )
     sonuc_kutu: Dict[str, Any] = {}
+    son_hata_kutu: Dict[str, str] = {"msg": ""}
 
     def _cagri() -> None:
         try:
             from google import genai
             from google.genai import types
 
-            client = genai.Client(api_key=api_key)
-        except Exception:
+            try:
+                client = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=7500),
+                )
+            except Exception:
+                client = genai.Client(api_key=api_key)
+        except Exception as init_err:
+            son_hata_kutu["msg"] = f"init:{str(init_err).replace(api_key, '***')[:120]}"
             return
         img_part = types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg")
-        for model_adi in GEMINI_MODELS + ("gemini-2.5-flash",):
+        for model_adi in GEMINI_VISION_MODELS:
             if _GEMINI_ATLA.get(model_adi, 0.0) > time.time():
                 continue
             try:
-                resp = client.models.generate_content(
-                    model=model_adi,
-                    contents=[sistem_istemi, img_part],
-                    config=types.GenerateContentConfig(
-                        temperature=0.1,
-                        max_output_tokens=260,
-                        response_mime_type="application/json",
-                    ),
-                )
+                cfg_kwargs: Dict[str, Any] = {
+                    "temperature": 0.1,
+                    "max_output_tokens": 1024,
+                    "response_mime_type": "application/json",
+                }
+                try:
+                    cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                    gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
+                except Exception:
+                    cfg_kwargs.pop("thinking_config", None)
+                    gen_cfg = types.GenerateContentConfig(**cfg_kwargs)
+                try:
+                    resp = client.models.generate_content(
+                        model=model_adi,
+                        contents=[sistem_istemi, img_part],
+                        config=gen_cfg,
+                    )
+                except Exception as first_err:
+                    if "thinking" in str(first_err).lower() and "thinking_config" in cfg_kwargs:
+                        cfg_kwargs.pop("thinking_config", None)
+                        resp = client.models.generate_content(
+                            model=model_adi,
+                            contents=[sistem_istemi, img_part],
+                            config=types.GenerateContentConfig(**cfg_kwargs),
+                        )
+                    else:
+                        raise
                 ham = (getattr(resp, "text", None) or "").strip()
                 if not ham:
+                    son_hata_kutu["msg"] = f"{model_adi}:bos_yanit"
                     continue
+                if ham.startswith("```"):
+                    ham = ham.strip("`").strip()
+                    if ham.lower().startswith("json"):
+                        ham = ham[4:].strip()
                 bas = ham.find("{")
                 son = ham.rfind("}")
-                if bas == -1 or son == -1:
+                if bas == -1 or son == -1 or son <= bas:
+                    son_hata_kutu["msg"] = f"{model_adi}:json_yok({ham[:60]})"
                     continue
                 veri = json.loads(ham[bas : son + 1])
                 risk_val = float(np.clip(float(veri.get("ai_risk_pct", 0.0)), 0.0, 100.0))
@@ -1769,10 +1824,12 @@ def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
                     "model": model_adi,
                     "ms": round((time.perf_counter() - t0) * 1000.0, 1),
                 }
+                GEMINI_SON_HATA.pop("vis_last", None)
                 return
             except Exception as hata:
-                mesaj = str(hata)
-                GEMINI_SON_HATA[f"vis:{model_adi}"] = mesaj.replace(api_key, "***")[:200]
+                mesaj = str(hata).replace(api_key, "***")[:200]
+                GEMINI_SON_HATA[f"vis:{model_adi}"] = mesaj
+                son_hata_kutu["msg"] = f"{model_adi}:{mesaj[:120]}"
                 if any(k in mesaj for k in ("429", "503", "too_many_requests", "service_unavailable", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
                     _GEMINI_ATLA[model_adi] = time.time() + 600.0
                 continue
@@ -1780,9 +1837,13 @@ def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
     try:
         t = threading.Thread(target=_cagri, daemon=True)
         t.start()
-        t.join(timeout=GEMINI_TIMEOUT_SN)
-    except Exception:
-        pass
+        t.join(timeout=GEMINI_VISION_TIMEOUT_SN)
+        if t.is_alive() and not son_hata_kutu["msg"]:
+            son_hata_kutu["msg"] = f"timeout_{GEMINI_VISION_TIMEOUT_SN:.0f}s"
+    except Exception as th_err:
+        son_hata_kutu["msg"] = f"thread:{str(th_err).replace(api_key, '***')[:100]}"
+    if "data" not in sonuc_kutu and son_hata_kutu["msg"]:
+        GEMINI_SON_HATA["vis_last"] = son_hata_kutu["msg"]
     return sonuc_kutu.get("data")
 
 
@@ -3006,7 +3067,7 @@ if aktif_veri_kaynagi is not None:
                 )
                 gemini_ood_tetiklendi = bool(
                     gemini_gorsel_aktif
-                    and (gemini_gorsel_skor >= 0.65)
+                    and (gemini_gorsel_skor >= 0.60)
                     and (not video_hibrit["is_hybrid"])
                     and (not anatomi_kismi_manipulasyon)
                     and (nihai_skor < 0.50)
@@ -3036,11 +3097,11 @@ if aktif_veri_kaynagi is not None:
                 elif gemini_ood_tetiklendi:
                     baz_skor = nihai_skor
                     nihai_skor = float(
-                        np.clip(max(baz_skor, 0.35 * baz_skor + 0.65 * gemini_gorsel_skor), 0.0, 1.0)
+                        np.clip(max(baz_skor, 0.20 * baz_skor + 0.80 * gemini_gorsel_skor), 0.0, 1.0)
                     )
                     formul_metin = (
-                        f"`Adaptif Difüzyon Füzyonu = 0.35×Temel(%{baz_skor*100:.1f}) "
-                        f"+ 0.65×GeminiGörsel(%{gemini_gorsel_skor*100:.1f}) = %{nihai_skor*100:.1f}`"
+                        f"`Adaptif Difüzyon Füzyonu = 0.20×Temel(%{baz_skor*100:.1f}) "
+                        f"+ 0.80×GeminiGörsel(%{gemini_gorsel_skor*100:.1f}) = %{nihai_skor*100:.1f}`"
                     )
                 hibrit_manipulasyon = bool(video_hibrit["is_hybrid"] or anatomi_kismi_manipulasyon)
                 sahte_mi = bool(hibrit_manipulasyon or (nihai_skor >= 0.50))
@@ -3071,6 +3132,9 @@ if aktif_veri_kaynagi is not None:
                             "v2_temp_avg": round(0.5 * (v2_temp_c23 + v2_temp_c40), 3),
                             "external_vit_active": dis_ai_aktif,
                             "external_vit_pct": round(ort_ai_dis * 100.0, 1),
+                            "gemini_visual_active": gemini_gorsel_aktif,
+                            "gemini_visual_pct": round(gemini_gorsel_skor * 100.0, 1),
+                            "gemini_visual_findings": (gemini_gorsel.get("bulgular") or []) if gemini_gorsel_aktif else [],
                             "scene_score_pct": round(etkin_sahne_skoru * 100.0, 1),
                             "scene_hybrid_active": sahne_hibrit_aktif,
                             "scene_hybrid_pct": round(sahne_hibrit_skoru * 100.0, 1),
@@ -3753,7 +3817,11 @@ if aktif_veri_kaynagi is not None:
                             BULUT_DIS_MODEL_ETIKET,
                             delta_color="off",
                         )
-                        st.caption("Bulut (~1 GB RAM) koruması: Ağırlık özgün yerel katmanlara aktarıldı.")
+                        vis_err = GEMINI_SON_HATA.get("vis_last")
+                        if vis_err:
+                            st.caption(f"Bulut koruması aktif • Gemini Görsel tanı: `{vis_err}`")
+                        else:
+                            st.caption("Bulut (~1 GB RAM) koruması: Ağırlık özgün yerel katmanlara aktarıldı.")
                 with mcols[3]:
                     if anatomi_vucut_el_var:
                         st.metric(
