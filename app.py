@@ -20,6 +20,8 @@ import streamlit as st
 import torch
 from PIL import Image
 
+import anatomi_ve_sahne as _anatomi_modul
+importlib.reload(_anatomi_modul)  # sicak yeniden yayinda eski onbellekli modulun kalmasini onler
 from anatomi_ve_sahne import (
     anatomi_analiz_et,
     arka_plan_yamalari_cikar,
