@@ -21,10 +21,25 @@ VisionRunningMode = mp.tasks.vision.RunningMode
 
 def mediapipe_modelleri_yukle():
     pose_lm, hand_lm = None, None
+    cpu_delegate = getattr(getattr(BaseOptions, "Delegate", None), "CPU", None)
+
+    def _base_opts(yol: str):
+        try:
+            with open(yol, "rb") as f:
+                buf = f.read()
+            if cpu_delegate is not None:
+                try:
+                    return BaseOptions(model_asset_buffer=buf, delegate=cpu_delegate)
+                except Exception:
+                    pass
+            return BaseOptions(model_asset_buffer=buf)
+        except Exception:
+            return BaseOptions(model_asset_path=yol)
+
     if os.path.exists(POSE_MODEL_YOL):
         try:
             pose_opts = PoseLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=POSE_MODEL_YOL),
+                base_options=_base_opts(POSE_MODEL_YOL),
                 running_mode=VisionRunningMode.IMAGE,
                 num_poses=1,
                 min_pose_detection_confidence=0.50,
@@ -32,11 +47,21 @@ def mediapipe_modelleri_yukle():
             )
             pose_lm = PoseLandmarker.create_from_options(pose_opts)
         except Exception:
-            pose_lm = None
+            try:
+                pose_opts = PoseLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=POSE_MODEL_YOL),
+                    running_mode=VisionRunningMode.IMAGE,
+                    num_poses=1,
+                    min_pose_detection_confidence=0.50,
+                    min_pose_presence_confidence=0.50,
+                )
+                pose_lm = PoseLandmarker.create_from_options(pose_opts)
+            except Exception:
+                pose_lm = None
     if os.path.exists(HAND_MODEL_YOL):
         try:
             hand_opts = HandLandmarkerOptions(
-                base_options=BaseOptions(model_asset_path=HAND_MODEL_YOL),
+                base_options=_base_opts(HAND_MODEL_YOL),
                 running_mode=VisionRunningMode.IMAGE,
                 num_hands=2,
                 min_hand_detection_confidence=0.60,
@@ -44,7 +69,17 @@ def mediapipe_modelleri_yukle():
             )
             hand_lm = HandLandmarker.create_from_options(hand_opts)
         except Exception:
-            hand_lm = None
+            try:
+                hand_opts = HandLandmarkerOptions(
+                    base_options=BaseOptions(model_asset_path=HAND_MODEL_YOL),
+                    running_mode=VisionRunningMode.IMAGE,
+                    num_hands=2,
+                    min_hand_detection_confidence=0.60,
+                    min_hand_presence_confidence=0.60,
+                )
+                hand_lm = HandLandmarker.create_from_options(hand_opts)
+            except Exception:
+                hand_lm = None
     return pose_lm, hand_lm
 
 
@@ -61,43 +96,127 @@ def _aralik_anomali(deger, alt, ust, tolerans):
     return 0.0
 
 
-def tam_gorsel_analiz_et(img_bgr, model_ai_q95, model_ai_q40, olasilik_ve_sure_fn):
-    """Kirpma yapmadan tam gorseli (arka plan + govde + sahne) 224x224'e olcekleyip
-    ai_q95, ai_q40, 2B FFT ve ELA ile analiz eder ve adim surelerini (ms) dondurur."""
+def tam_gorsel_analiz_et(img_bgr, model_ai_q95=None, model_ai_q40=None, olasilik_ve_sure_fn=None):
+    """Tam gorsel uzerinde yalnizca orijinal cozunurluklu adli sinyal (2B FFT + Q=90 ELA + 8x8 blok)
+    hesaplar. Eski tam-kare yuz modeli (ai_q95/ai_q40) gecisi kaldirilmistir (SahneHibritAg aktiftir)."""
     t_bas = time.perf_counter()
     tam_224 = cv2.resize(img_bgr, (224, 224), interpolation=cv2.INTER_AREA)
-    p_q95, ms_q95 = olasilik_ve_sure_fn(model_ai_q95, tam_224)
-    p_q40, ms_q40 = olasilik_ve_sure_fn(model_ai_q40, tam_224)
 
     t_sinyal = time.perf_counter()
     # ELA ve 8x8 JPEG blok izi orijinal cozunurluklu img_bgr uzerinde (resize oncesi) hesaplanir
     log_mag, radyal_profil, ela_harita, yf_oran, of_oran, ela_ort, ela_orta_oran, blok_orani = fft_ve_ela_hesapla(img_bgr)
     ms_fft_ela = (time.perf_counter() - t_sinyal) * 1000.0
 
-    model_skor = 0.5 * p_q95 + 0.5 * p_q40
     # 2B FFT yuksek frekans ve ELA sinyali katkisi
     fft_skor = float(np.clip((yf_oran - 58.0) / 22.0, 0.0, 1.0))
     ela_skor = float(np.clip((ela_ort - 0.80) / 2.50, 0.0, 1.0))
     sinyal_skor = 0.70 * fft_skor + 0.30 * ela_skor
 
-    tam_gorsel_skoru = float(np.clip(0.75 * model_skor + 0.25 * sinyal_skor, 0.0, 1.0))
+    tam_gorsel_skoru = float(np.clip(sinyal_skor, 0.0, 1.0))
     ms_toplam = (time.perf_counter() - t_bas) * 1000.0
     return {
         "tam_224": tam_224,
-        "p_q95": float(p_q95),
-        "p_q40": float(p_q40),
-        "ms_model": float(ms_q95 + ms_q40),
+        "p_q95": 0.0,
+        "p_q40": 0.0,
+        "ms_model": 0.0,
         "ms_fft_ela": float(ms_fft_ela),
         "ms_toplam": float(ms_toplam),
         "yf_oran": float(yf_oran),
         "ela_ort": float(ela_ort),
         "blok_orani": float(blok_orani),
-        "model_skor": float(model_skor),
+        "model_skor": 0.0,
         "sinyal_skor": float(sinyal_skor),
         "tam_gorsel_skoru": tam_gorsel_skoru,
         "log_mag": log_mag,
         "ela_harita": ela_harita,
     }
+
+
+def arka_plan_yamalari_cikar(img_bgr, face_boxes=None, top_k: int = 3, yama_boyut: int = 224):
+    """Tespit edilen yuz kutularini (%15 marjla) maskeleyerek yuz disindaki arka plan bolgelerinden
+    Sobel/Laplacian kenar ve yazi yogunlugu en yuksek top_k adet orijinal cozunurluklu yama cikarir.
+    Donus: [(yama_224_bgr, (x1, y1, x2, y2), enerji_skoru), ...]"""
+    if img_bgr is None or img_bgr.size == 0:
+        return []
+    h, w = img_bgr.shape[:2]
+    min_k = min(h, w)
+    if min_k < 260:
+        return []
+
+    # Yuz maskesi (True = yuz bolgesi, arka plan yamasi burayla yuksek oranda cakismamali)
+    yuz_maske = np.zeros((h, w), dtype=np.uint8)
+    for box in (face_boxes or []):
+        try:
+            bx1, by1, bx2, by2 = [int(round(float(v))) for v in box[:4]]
+            bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+            mx, my = int(round(bw * 0.15)), int(round(bh * 0.15))
+            x1 = max(0, bx1 - mx)
+            y1 = max(0, by1 - my)
+            x2 = min(w, bx2 + mx)
+            y2 = min(h, by2 + my)
+            if x2 > x1 and y2 > y1:
+                yuz_maske[y1:y2, x1:x2] = 1
+        except Exception:
+            continue
+
+    gri = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    gx = cv2.Sobel(gri, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gri, cv2.CV_32F, 0, 1, ksize=3)
+    kenar = np.hypot(gx, gy)
+    lap = np.abs(cv2.Laplacian(gri, cv2.CV_32F))
+    detay_harita = 0.65 * kenar + 0.35 * lap
+
+    # Orijinal cozunurlukte dengeli yama boyutu (poster/raf/nesneyi tam alacak kadar genis, detayi koruyacak kadar yakin)
+    pw = int(np.clip(round(min_k * 0.38), 224, min(420, min_k)))
+    ph = pw
+    adim = max(64, pw // 2)
+
+    ys = list(range(0, max(1, h - ph + 1), adim))
+    if ys and ys[-1] != h - ph:
+        ys.append(h - ph)
+    xs = list(range(0, max(1, w - pw + 1), adim))
+    if xs and xs[-1] != w - pw:
+        xs.append(w - pw)
+
+    adaylar = []
+    for y1 in ys:
+        for x1 in xs:
+            x2, y2 = x1 + pw, y1 + ph
+            if x2 > w or y2 > h:
+                continue
+            yuz_oran = float(yuz_maske[y1:y2, x1:x2].mean())
+            if yuz_oran > 0.20:
+                continue
+            # Duz tek-renk duvar/karanlik perde yerine detay/yazi/nesne tasiyan bolgeleri one cikar
+            yama_gri = gri[y1:y2, x1:x2]
+            if float(yama_gri.std()) < 14.0:
+                continue
+            enerji = float(detay_harita[y1:y2, x1:x2].mean())
+            adaylar.append((enerji, (x1, y1, x2, y2)))
+
+    adaylar.sort(key=lambda t: t[0], reverse=True)
+
+    secilen = []
+    for enerji, (x1, y1, x2, y2) in adaylar:
+        cakisma = False
+        for _, (sx1, sy1, sx2, sy2), _ in secilen:
+            ix1, iy1 = max(x1, sx1), max(y1, sy1)
+            ix2, iy2 = min(x2, sx2), min(y2, sy2)
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                if inter / float(pw * ph) > 0.25:
+                    cakisma = True
+                    break
+        if cakisma:
+            continue
+        ham_yama = img_bgr[y1:y2, x1:x2]
+        interp = cv2.INTER_AREA if pw > yama_boyut else cv2.INTER_LINEAR
+        yama_224 = cv2.resize(ham_yama, (yama_boyut, yama_boyut), interpolation=interp)
+        secilen.append((yama_224, (x1, y1, x2, y2), round(enerji, 2)))
+        if len(secilen) >= top_k:
+            break
+
+    return secilen
 
 
 def _bgr_to_rgb_uint8(img_girdi) -> np.ndarray:

@@ -22,6 +22,7 @@ from PIL import Image
 
 from anatomi_ve_sahne import (
     anatomi_analiz_et,
+    arka_plan_yamalari_cikar,
     mediapipe_modelleri_yukle,
     tam_gorsel_analiz_et,
 )
@@ -731,8 +732,21 @@ def _rgb_to_data_uri(img_rgb: np.ndarray) -> str:
     return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
 
 
+def _model_dosya_imzasi() -> str:
+    """models/*.pth dosya boyut ve degisiklik zamanlarini ozetler; yeni agirlik push edildiginde
+    @st.cache_resource aninda tazelenir."""
+    parcalar: List[str] = []
+    try:
+        for p in sorted(glob.glob(os.path.join(MODEL_DIR, "*.pth"))):
+            st_bilgi = os.stat(p)
+            parcalar.append(f"{os.path.basename(p)}:{st_bilgi.st_size}:{int(st_bilgi.st_mtime)}")
+    except Exception:
+        pass
+    return hashlib.md5("|".join(parcalar).encode("utf-8")).hexdigest()[:12]
+
+
 @st.cache_resource(show_spinner=False)
-def modelleri_yukle():
+def modelleri_yukle(_model_imza: str = ""):
     detector = cv2.FaceDetectorYN.create(YUNET_YOL, "", (320, 320), 0.65, 0.3, 5000)
     haar_cascade = None
     try:
@@ -800,7 +814,7 @@ def dis_ai_modeli_yukle():
 
 
 @st.cache_resource(show_spinner=False)
-def hibrit_v2_modelleri_getir() -> Dict[str, torch.nn.Module]:
+def hibrit_v2_modelleri_getir(_model_imza: str = "") -> Dict[str, torch.nn.Module]:
     """Özgün CiftDalliHibritAgV2 (v2_c23, v2_c40) ağırlıklarını @st.cache_resource ile yükler."""
     yuklu: Dict[str, torch.nn.Module] = {}
     if hibrit_v2_olustur is None:
@@ -849,8 +863,9 @@ def _yerel_ortam_mi() -> bool:
     return os.name == "nt" and not os.path.isdir("/mount/src")
 
 
-detector, haar_cascade, modeller, sahne_hibrit_model, pose_lm, hand_lm = modelleri_yukle()
-hibrit_v2_modeller = hibrit_v2_modelleri_getir()
+_AKTIF_MODEL_IMZA = _model_dosya_imzasi()
+detector, haar_cascade, modeller, sahne_hibrit_model, pose_lm, hand_lm = modelleri_yukle(_AKTIF_MODEL_IMZA)
+hibrit_v2_modeller = hibrit_v2_modelleri_getir(_AKTIF_MODEL_IMZA)
 ai_pipe, dis_ai_hata = dis_ai_modeli_yukle()
 gemini_hazir = bool(_gemini_api_key_al())
 gc.collect()
@@ -982,6 +997,7 @@ def _yuz_geometri_dogrula(
         "is_low_res": bool(min(fw, fh) < YUZ_KUCUK_ESIK_PX),
         "area_px": area_px,
         "rank_weight": float(score * np.sqrt(max(area_px, 1.0))),
+        "bbox": (int(max(0, x)), int(max(0, y)), int(min(w, x + fw)), int(min(h, y + fh))),
     }
 
 
@@ -1152,7 +1168,7 @@ def genel_ai_olasilik(ai_pipe_obj, img_bgr):
 def gradcam_onbellekli(yuz_bytes: bytes, model_ad: str, hedef: int = 1):
     """MobileNetV3 (features[-1]) ve CiftDalliHibritAgV2 (asama4[-1]) için önbellekli Grad-CAM."""
     yuz_bgr = np.frombuffer(yuz_bytes, dtype=np.uint8).reshape(224, 224, 3)
-    hv2_map = hibrit_v2_modelleri_getir()
+    hv2_map = hibrit_v2_modelleri_getir(_AKTIF_MODEL_IMZA)
     if model_ad in hv2_map and hibrit_v2_gradcam is not None:
         ov_rgb, _, _, kapi_bilgi = hibrit_v2_gradcam(hv2_map[model_ad], yuz_bgr, hedef=hedef)
         return ov_rgb, float(kapi_bilgi.get("ham_max", 0.0))
@@ -1190,7 +1206,7 @@ def coklu_xai_ve_sinyal_onbellekli(kare_bytes: bytes, model_ad: str, hedef: int)
     """Grad-CAM, Grad-CAM++, Saliency, Occlusion ve 2B FFT/ELA hesaplamasını önbellekli çalıştırır."""
     t0 = time.perf_counter()
     aktif_kare = np.frombuffer(kare_bytes, dtype=np.uint8).reshape(224, 224, 3)
-    hv2_map = hibrit_v2_modelleri_getir()
+    hv2_map = hibrit_v2_modelleri_getir(_AKTIF_MODEL_IMZA)
     if model_ad in hv2_map:
         aktif_model = hv2_map[model_ad]
         act, grad, th_list = [], [], []
@@ -1649,49 +1665,71 @@ def gemini_uzman_yorumu_uret(ozet: Dict[str, Any]) -> Dict[str, Any]:
     )
 
     sonuc_kutu: Dict[str, str] = {"text": "", "model": ""}
-
-    def _cagri() -> None:
-        try:
-            from google import genai
-
-            client = genai.Client(api_key=api_key)
-        except Exception:
-            return
-        for model_adi in GEMINI_MODELS:
-            if _GEMINI_ATLA.get(model_adi, 0.0) > time.time():
-                continue
-            try:
-                resp = client.interactions.create(
-                    model=model_adi,
-                    system_instruction=sistem_talimati,
-                    input=kullanici_istemi,
-                    store=False,
-                    generation_config={"max_output_tokens": 380},
-                    timeout=4.0,
-                )
-                cikti = (getattr(resp, "output_text", None) or "").strip()
-                if not cikti and getattr(resp, "outputs", None):
-                    parcalar = [
-                        getattr(o, "text", "").strip()
-                        for o in resp.outputs
-                        if getattr(o, "text", None)
-                    ]
-                    cikti = " ".join(p for p in parcalar if p).strip()
-                if cikti:
-                    sonuc_kutu["text"] = cikti
-                    sonuc_kutu["model"] = model_adi
-                    return
-            except Exception as hata:
-                mesaj = str(hata)
-                GEMINI_SON_HATA[model_adi] = mesaj.replace(api_key, "***")[:200]
-                if any(k in mesaj for k in ("429", "503", "too_many_requests", "service_unavailable", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
-                    _GEMINI_ATLA[model_adi] = time.time() + 600.0
-                continue
+    aday_modeller = [m for m in GEMINI_VISION_MODELS if _GEMINI_ATLA.get(m, 0.0) <= time.time()]
+    if not aday_modeller:
+        aday_modeller = list(GEMINI_VISION_MODELS)
 
     try:
-        t = threading.Thread(target=_cagri, daemon=True)
-        t.start()
-        t.join(timeout=GEMINI_TIMEOUT_SN)
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=api_key)
+
+        def _yorum_tek(model_adi: str) -> Tuple[str, str]:
+            try:
+                cfg_kw: Dict[str, Any] = {
+                    "system_instruction": sistem_talimati,
+                    "temperature": 0.2,
+                    "max_output_tokens": 420,
+                }
+                try:
+                    cfg_kw["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
+                    gcfg = types.GenerateContentConfig(**cfg_kw)
+                except Exception:
+                    cfg_kw.pop("thinking_config", None)
+                    gcfg = types.GenerateContentConfig(**cfg_kw)
+                try:
+                    resp = client.models.generate_content(
+                        model=model_adi,
+                        contents=kullanici_istemi,
+                        config=gcfg,
+                    )
+                except Exception as first_err:
+                    if "thinking" in str(first_err).lower() and "thinking_config" in cfg_kw:
+                        cfg_kw.pop("thinking_config", None)
+                        resp = client.models.generate_content(
+                            model=model_adi,
+                            contents=kullanici_istemi,
+                            config=types.GenerateContentConfig(**cfg_kw),
+                        )
+                    else:
+                        raise
+                cikti = (getattr(resp, "text", None) or "").strip()
+                return model_adi, cikti
+            except Exception as hata:
+                mesaj = str(hata).replace(api_key, "***")
+                GEMINI_SON_HATA[model_adi] = mesaj[:200]
+                if any(k in mesaj for k in ("429", "503", "too_many_requests", "service_unavailable", "RESOURCE_EXHAUSTED", "UNAVAILABLE")):
+                    _GEMINI_ATLA[model_adi] = time.time() + 600.0
+                return model_adi, ""
+
+        executor = ThreadPoolExecutor(max_workers=len(aday_modeller))
+        try:
+            futs = [executor.submit(_yorum_tek, m) for m in aday_modeller]
+            for fut in as_completed(futs, timeout=5.0):
+                try:
+                    m_adi, cikti = fut.result()
+                except Exception:
+                    continue
+                if cikti:
+                    sonuc_kutu["text"] = cikti
+                    sonuc_kutu["model"] = m_adi
+                    break
+        except FuturesTimeoutError:
+            pass
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
     except Exception:
         pass
 
@@ -1713,35 +1751,97 @@ def gemini_uzman_yorumu_uret(ozet: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def gemini_gorsel_adli_analiz(img_bgr: np.ndarray) -> Optional[Dict[str, Any]]:
-    """0 MB ek yerel RAM harcayarak Gemini Multimodal API üzerinden yeni nesil difüzyon
-    (Flux/Midjourney) ve bölgesel AI düzenleme izlerini (plastik cilt, yapay ışık,
-    orantısız vücut/el, arka plan tutarsızlığı) inceler. API anahtarı yoksa veya hata olursa None döner."""
+def _adli_kolaj_2x2_olustur(
+    img_bgr: np.ndarray,
+    face_boxes: Optional[List[Tuple[int, int, int, int]]] = None,
+    bg_patches: Optional[List[Tuple[np.ndarray, Tuple[int, int, int, int], float]]] = None,
+) -> np.ndarray:
+    """Gemini Gorsel Adli icin 1024x1024 2x2 adli kolaj olusturur:
+    [1] Tam gorsel, [2] Yatay ayna cevrilmis tam gorsel (selfie yazilarini duz okumak icin),
+    [3] 1:1 orijinal cozunurluklu en detayli arka plan kirpimi (poster/yazi/raf/nesne),
+    [4] 1:1 orijinal cozunurluklu yuz + sac-arka plan siniri kirpimi."""
+    h, w = img_bgr.shape[:2]
+    p_boyut = 512
+
+    def _kare_sigdir(im: np.ndarray, etiket: str) -> np.ndarray:
+        ih, iw = im.shape[:2]
+        olcek = min(p_boyut / max(iw, 1), p_boyut / max(ih, 1))
+        nw, nh = max(1, int(round(iw * olcek))), max(1, int(round(ih * olcek)))
+        interp = cv2.INTER_AREA if olcek < 1.0 else cv2.INTER_LINEAR
+        r = cv2.resize(im, (nw, nh), interpolation=interp)
+        tuval = np.zeros((p_boyut, p_boyut, 3), dtype=np.uint8)
+        y0 = (p_boyut - nh) // 2
+        x0 = (p_boyut - nw) // 2
+        tuval[y0 : y0 + nh, x0 : x0 + nw] = r
+        cv2.rectangle(tuval, (0, 0), (p_boyut, 26), (10, 15, 28), -1)
+        cv2.putText(tuval, etiket, (8, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (125, 211, 252), 1, cv2.LINE_AA)
+        return tuval
+
+    p1 = _kare_sigdir(img_bgr, "1: TAM GORSEL")
+    p2 = _kare_sigdir(cv2.flip(img_bgr, 1), "2: AYNA CEVRILMIS (YAZI OKU)")
+
+    # Panel 3: En yuksek detayli arka plan bolgesinin 1:1 kirpimi (ayrica ayna cevrilmis yazi varsa okunur)
+    if bg_patches:
+        bx1, by1, bx2, by2 = bg_patches[0][1]
+        bg_ham = img_bgr[max(0, by1) : min(h, by2), max(0, bx1) : min(w, bx2)]
+    else:
+        bg_ham = img_bgr[0 : max(1, h // 2), max(0, w // 2) : w]
+    p3 = _kare_sigdir(bg_ham if bg_ham.size else img_bgr, "3: ARKA PLAN 1:1 DETAY")
+
+    # Panel 4: Yuz + sac-arka plan siniri 1:1 kirpimi
+    if face_boxes:
+        fx1, fy1, fx2, fy2 = [int(round(float(v))) for v in face_boxes[0][:4]]
+        fw, fh = max(1, fx2 - fx1), max(1, fy2 - fy1)
+        cx, cy = (fx1 + fx2) // 2, (fy1 + fy2) // 2
+        kenar = int(round(max(fw, fh) * 1.45))
+        x1 = max(0, cx - kenar // 2)
+        y1 = max(0, cy - kenar // 2)
+        x2 = min(w, cx + kenar // 2)
+        y2 = min(h, cy + kenar // 2)
+        yuz_ham = img_bgr[y1:y2, x1:x2]
+    else:
+        yuz_ham = img_bgr[h // 4 : (3 * h) // 4, w // 4 : (3 * w) // 4]
+    p4 = _kare_sigdir(yuz_ham if yuz_ham.size else img_bgr, "4: YUZ/SAC SINIRI 1:1")
+
+    ust = np.hstack([p1, p2])
+    alt = np.hstack([p3, p4])
+    return np.vstack([ust, alt])
+
+
+def gemini_gorsel_adli_analiz(
+    img_bgr: np.ndarray,
+    face_boxes: Optional[List[Tuple[int, int, int, int]]] = None,
+    bg_patches: Optional[List[Tuple[np.ndarray, Tuple[int, int, int, int], float]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """0 MB ek yerel RAM harcayarak Gemini Multimodal API üzerinden 2x2 adli kolaj ile
+    yeni nesil difüzyon (Flux/Midjourney/Imagen/GPT-Image), arka plan yazı/nesne bozuklukları ve
+    bölgesel AI düzenleme izlerini inceler. API anahtarı yoksa veya hata olursa None döner."""
     api_key = _gemini_api_key_al()
     if not api_key or img_bgr is None or img_bgr.size == 0:
         return None
     t0 = time.perf_counter()
 
-    # Bant genişliği ve hız için en uzun kenarı 768 px'e küçültüp JPEG baytlarına çevir
-    h, w = img_bgr.shape[:2]
-    max_dim = max(h, w)
-    if max_dim > 768:
-        olcek = 768.0 / float(max_dim)
-        kucuk = cv2.resize(img_bgr, (max(1, int(w * olcek)), max(1, int(h * olcek))), interpolation=cv2.INTER_AREA)
-    else:
-        kucuk = img_bgr
-    ok, buf = cv2.imencode(".jpg", kucuk, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+    kolaj = _adli_kolaj_2x2_olustur(img_bgr, face_boxes=face_boxes, bg_patches=bg_patches)
+    ok, buf = cv2.imencode(".jpg", kolaj, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
     if not ok:
         return None
     jpeg_bytes = bytes(buf)
 
     sistem_istemi = (
-        "Adli görüntü uzmanısın. Görseli yeni nesil AI selfie/portre (Flux, Midjourney, SDXL, Imagen, GPT-Image) "
-        "ve bölgesel düzenleme açısından incele: 1) Arka plan poster/yazı/forma/logolarda bozuk, ters veya anlamsız harfler; "
-        "2) Aşırı pürüzsüz/plastik cilt veya yapay düşük-ışık gölgelendirme; "
-        "3) Saç-arka plan erimesi, göz yansıması asimetrisi; "
-        "4) Raf/mobilya/bitki/el/vücut geometrisi ve anatomik tutarsızlıklar. "
-        "Kalibrasyon: doğal kamera fotoğrafı -> 5-35; belirsiz -> 36-60; belirgin AI/düzenleme -> 65-98. "
+        "Adli görüntü uzmanısın. Sana aynı fotoğrafın 2x2 adli inceleme kolajı veriliyor:\n"
+        "- Panel 1: Tam görsel\n"
+        "- Panel 2: Yatay ayna çevrilmiş tam görsel (ayna selfie dosyalarında yazı ters görünür; Panel 1 ve Panel 2'den yazının düz okunduğu paneli kullan)\n"
+        "- Panel 3: En yüksek detaylı 1:1 arka plan kırpımı (poster/yazı/raf/nesne)\n"
+        "- Panel 4: 1:1 yüz ve saç-arka plan sınırı kırpımı\n"
+        "Şu 4 adli testi sırayla uygula:\n"
+        "1) YAZI/POSTER/LOGO TESTİ: Arka plandaki tüm yazıları (düz okunan panelde) HARF HARF oku. "
+        "Yazı sadece ters (ayna) görünüyor ama düz çevrilince doğru okunuyorsa bu DOĞALDIR ve AI kanıtı değildir. "
+        "Düz çevrilmiş halde bile harfler bozuk, erimiş, anlamsız veya tutarsızsa bu güçlü AI üretim kanıtıdır.\n"
+        "2) ARKA PLAN NESNE TESTİ: Panel 3'te raf, figür, bitki, duvar çizgisi, perde kıvrımı ve gölge tutarlılığını incele.\n"
+        "3) CİLT & SAÇ SINIRI TESTİ: Panel 4'te sentetik pürüzsüzlük, yapay düşük-ışık yumuşaması, saç tellerinin duvara erimesi ve göz ışık yansıması asimetrisine bak.\n"
+        "4) ANATOMİ/DÜZENLEME TESTİ: Orantısız vücut/el veya bölgesel AI düzenleme izi var mı bak.\n"
+        "Kalibrasyon: Gerçek doğal kamera fotoğrafı (yazılar düzgün, doğal kusurlar/doku) -> 5-35; "
+        "şüpheli/belirsiz -> 40-58; belirgin AI üretimi veya bozuk arka plan yazısı/nesnesi -> 65-98.\n"
         "SADECE geçerli JSON döndür: "
         '{"ai_risk_pct": <0-100 sayi>, "bulgular": ["kisa bulgu 1", "kisa bulgu 2"], "ozet": "1 cumle Turkce ozet"}'
     )
@@ -2288,7 +2388,7 @@ def a4_rapor_html_uret(
 
 # --- HERO ÜST BAŞLIK ---
 donanim_kisa = f"{cihaz.upper()} ({torch.cuda.get_device_name(0)})" if cihaz == "cuda" else "CPU"
-hibrit_v2_modeller = hibrit_v2_modelleri_getir()
+hibrit_v2_modeller = hibrit_v2_modelleri_getir(_AKTIF_MODEL_IMZA)
 hibrit_v2_hazir = len(hibrit_v2_modeller) == 2
 st.markdown(
     f"""
@@ -2298,16 +2398,16 @@ st.markdown(
         <div class="cyber-pill-row">
           <span class="cyber-pill"><span class="cyber-dot"></span>{html_lib.escape(donanim_kisa)}</span>
           <span class="cyber-pill">HibritV2: {'Hazır' if hibrit_v2_hazir else 'Bekleniyor'}</span>
-          <span class="cyber-pill">SahneHibritAg: {'Hazır' if sahne_hibrit_model is not None else 'Çevrimdışı'}</span>
-          <span class="cyber-pill">4 Ana Model Hazır</span>
-          <span class="cyber-pill">Dış ViT: {'Aktif' if ai_pipe is not None else BULUT_DIS_MODEL_ETIKET}</span>
-          <span class="cyber-pill">Gemini AI: {'Yapılandırıldı' if gemini_hazir else 'Yerel Sentez'}</span>
+          <span class="cyber-pill">SahneHibritAg (Çoklu-Yama): {'Hazır' if sahne_hibrit_model is not None else 'Çevrimdışı'}</span>
+          <span class="cyber-pill">4 Ana Model (AI v2)</span>
+          <span class="cyber-pill">MediaPipe: {'Hazır' if (pose_lm or hand_lm) else 'Pasif'}</span>
+          <span class="cyber-pill">Gemini Adli: {'Aktif' if gemini_hazir else 'Yerel Sentez'}</span>
         </div>
       </div>
       <div class="cyber-hero-title">Hafif ve Açıklanabilir Yapay Zekâ ile Çok Ölçekli Sahtecilik Tespiti</div>
       <div class="cyber-hero-sub">
-        İki Uzmanlı Özgün Mimari: Yüz Uzmanı <code>CiftDalliHibritAgV2</code> (SRM+IBN + 2B FFT + Kalibrasyon) &amp; Yüzsüz Sahne Uzmanı <code>SahneHibritAg</code>
-        &nbsp;|&nbsp; 4 MobileNetV3-Small (<code>c23</code>, <code>c40</code>, <code>ai_q95</code>, <code>ai_q40</code>) + Dış ViT + MediaPipe Anatomi
+        İki Uzmanlı Özgün Mimari: Yüz Uzmanı <code>CiftDalliHibritAgV2</code> (SRM+IBN + 2B FFT + Kalibrasyon) &amp; Çoklu-Yama Arka Plan Uzmanı <code>SahneHibritAg</code>
+        &nbsp;|&nbsp; 4 MobileNetV3-Small (<code>c23</code>, <code>c40</code>, <code>ai_v2_q95</code>, <code>ai_v2_q40</code>) + 2×2 Görsel Adli + MediaPipe Anatomi
       </div>
     </div>
     """,
@@ -2316,9 +2416,7 @@ st.markdown(
 
 # --- YAN MENÜ (SIDEBAR — TEMİZ KARTLAR) ---
 dis_vit_sb_satir = (
-    f"<li><b>Dış Referans ViT (Yüzlü %15, Yüzsüz %40):</b> <code>{GENEL_AI_MODEL}</code> (120 yüz testinde Q=95 %70,8, AUC 0,809, Q=40 %67,5).</li>"
-    if ai_pipe is not None
-    else f"<li><b>Dış Referans ViT:</b> {BULUT_DIS_MODEL_ETIKET} (%0 ağırlık — karar özgün yerel katmanlarla üretilir).</li>"
+    "<li><b>2×2 Görsel &amp; Arka Plan Adli Motoru (0 MB RAM):</b> Tam kare + ayna çevrilmiş yazı okuması + 1:1 arka plan detay + 1:1 yüz/saç sınırı incelemesi.</li>"
 )
 st.sidebar.markdown(
     f"""
@@ -2326,13 +2424,12 @@ st.sidebar.markdown(
       <div class="sb-card-title">⚡ Sistem ve Donanım</div>
       <div><b>Aktif Donanım:</b> {html_lib.escape(donanim_kisa)}</div>
       <div><b>CiftDalliHibritAgV2 (Yüz):</b> {'Hazır (c23 & c40)' if hibrit_v2_hazir else 'Bekleniyor'}</div>
-      <div><b>SahneHibritAg (Sahne/Arka Plan):</b> {'Hazır (Aktif)' if sahne_hibrit_model is not None else 'Çevrimdışı'}</div>
+      <div><b>SahneHibritAg (Arka Plan/Sahne):</b> {'Hazır (Çoklu-Yama)' if sahne_hibrit_model is not None else 'Çevrimdışı'}</div>
       <div><b>MediaPipe Pose/Hands:</b> {'Hazır' if (pose_lm or hand_lm) else 'Çevrimdışı (Nötr)'}</div>
-      <div><b>Dış ViT (Ateeqq):</b> {'Aktif' if ai_pipe is not None else BULUT_DIS_MODEL_ETIKET}</div>
-      <div><b>Gemini Jüri Yorumu:</b> {'API Anahtarı Yüklü' if gemini_hazir else 'Yerel Akademik Motor'}</div>
+      <div><b>Gemini 2×2 Görsel &amp; Jüri:</b> {'API Anahtarı Yüklü' if gemini_hazir else 'Yerel Akademik Motor'}</div>
     </div>
     <div class="sb-card">
-      <div class="sb-card-title">🎯 Yüz Modelleri (Yüzlü — %60 / %78)</div>
+      <div class="sb-card-title">🎯 Yüz Modelleri (Yüzlü — %55 / %48)</div>
       <ul>
         <li><b>Özgün CiftDalliHibritAgV2 (<code>v2_c23</code> &amp; <code>v2_c40</code>, 2,26 MB):</b><br/>
             %100 sıfırdan saf PyTorch: Sabit 5×5 SRM gürültü artığı + IBN + Coordinate Attention &amp; Luma/Kroma 2B FFT çapraz kapılı füzyon + Post-hoc Sıcaklık Kalibrasyonu (<code>T</code>).</li>
@@ -2510,7 +2607,7 @@ if aktif_veri_kaynagi is not None:
                 yuz_var = len(kareler) > 0
 
                 # 1) YÜZ KATMANI (Çoklu yüz: en iyi 4 doğrulanmış yüzün ağırlıklı analizi + CiftDalliHibritAgV2)
-                hibrit_v2_modeller = hibrit_v2_modelleri_getir()
+                hibrit_v2_modeller = hibrit_v2_modelleri_getir(_AKTIF_MODEL_IMZA)
                 hibrit_v2_hazir = len(hibrit_v2_modeller) == 2
                 sonuc: Dict[str, List[Tuple[float, float, float]]] = {
                     k: [] for k in ("c23", "c40", "ai_q95", "ai_q40")
@@ -2632,7 +2729,7 @@ if aktif_veri_kaynagi is not None:
                         v2_temp_c23 = float(hibrit_v2_sonuc["v2_c23"][0]["temperature"])
                         v2_temp_c40 = float(hibrit_v2_sonuc["v2_c40"][0]["temperature"])
                     fs_mv3 = 0.5 * (ort_c23 + ort_c40)
-                    ai_mv3 = 0.5 * (ort_ai95 + ort_ai40)
+                    ai_mv3 = 0.75 * max(ort_ai95, ort_ai40) + 0.25 * min(ort_ai95, ort_ai40)
                     fs_ens = (
                         0.85 * max(fs_mv3, ort_v2_birlesik) + 0.15 * min(fs_mv3, ort_v2_birlesik)
                         if hibrit_v2_aktif
@@ -2640,28 +2737,51 @@ if aktif_veri_kaynagi is not None:
                     )
                     yuz_skoru = float(max(fs_ens, ai_mv3))
 
-                # 2) TAM GÖRSEL / SAHNE KATMANI + ÖZGÜN SAHNE HİBRİT AĞI (YÜZSÜZ KARELER)
-                tam_analizler = [
-                    tam_gorsel_analiz_et(
-                        f, modeller["ai_q95"], modeller["ai_q40"], olasilik_ve_sure
-                    )
-                    for f in tam_kareler
-                ]
+                # 2) TAM GÖRSEL SİNYALİ (2B FFT + ELA) + ÇOKLU-YAMA ARKA PLAN SAHNEHİBRİTAG
+                tam_analizler = [tam_gorsel_analiz_et(f) for f in tam_kareler]
                 tam_gorsel_skoru = float(
                     np.mean([a["tam_gorsel_skoru"] for a in tam_analizler])
                 )
-                ort_tam_q95 = float(np.mean([a["p_q95"] for a in tam_analizler]))
-                ort_tam_q40 = float(np.mean([a["p_q40"] for a in tam_analizler]))
+                ort_tam_q95 = 0.0
+                ort_tam_q40 = 0.0
                 ort_tam_yf = float(np.mean([a["yf_oran"] for a in tam_analizler]))
                 ort_tam_ela = float(np.mean([a["ela_ort"] for a in tam_analizler]))
                 ms_tam_gorsel = float(np.median([a["ms_toplam"] for a in tam_analizler]))
 
                 sahne_hibrit_kareler: List[Optional[Dict[str, float]]] = []
-                for k_rec in kare_kayitlari:
+                ilk_kare_bg_yamalar: List[Tuple[np.ndarray, Tuple[int, int, int, int], float]] = []
+                ilk_kare_yuz_kutulari: List[Tuple[int, int, int, int]] = []
+                arka_plan_max_skorlar: List[float] = []
+                for idx_sh, k_rec in enumerate(kare_kayitlari):
+                    k_kutular = [f["bbox"] for f in (k_rec.get("faces") or []) if f.get("bbox")]
+                    bg_yamalar = arka_plan_yamalari_cikar(k_rec["ham"], face_boxes=k_kutular, top_k=3, yama_boyut=224)
+                    if idx_sh == 0:
+                        ilk_kare_bg_yamalar = bg_yamalar
+                        ilk_kare_yuz_kutulari = k_kutular
                     if sahne_hibrit_model is not None:
-                        sahne_hibrit_kareler.append(
-                            sahne_hibrit_olasilik_ve_kapi(sahne_hibrit_model, k_rec["ham"])
-                        )
+                        tam_sh = sahne_hibrit_olasilik_ve_kapi(sahne_hibrit_model, k_rec["ham"])
+                        if tam_sh is not None:
+                            yama_probs: List[float] = []
+                            yama_ms = 0.0
+                            for y_img, _y_box, _y_en in bg_yamalar:
+                                y_res = sahne_hibrit_olasilik_ve_kapi(sahne_hibrit_model, y_img)
+                                if y_res is not None:
+                                    yama_probs.append(float(y_res["prob"]))
+                                    yama_ms += float(y_res["ms"])
+                            if yama_probs:
+                                ort_yama = float(np.mean(yama_probs))
+                                max_yama = float(max(yama_probs))
+                                arka_plan_max_skorlar.append(max_yama)
+                                birlesik_sh_prob = float(np.clip(0.65 * float(tam_sh["prob"]) + 0.35 * ort_yama, 0.0, 1.0))
+                                tam_sh = dict(tam_sh)
+                                tam_sh["tam_prob"] = float(tam_sh["prob"])
+                                tam_sh["arka_plan_ort"] = ort_yama
+                                tam_sh["arka_plan_max"] = max_yama
+                                tam_sh["prob"] = birlesik_sh_prob
+                                tam_sh["ms"] = float(tam_sh["ms"]) + yama_ms
+                            sahne_hibrit_kareler.append(tam_sh)
+                        else:
+                            sahne_hibrit_kareler.append(None)
                     else:
                         sahne_hibrit_kareler.append(None)
 
@@ -2672,6 +2792,7 @@ if aktif_veri_kaynagi is not None:
                     if sahne_hibrit_aktif
                     else 0.0
                 )
+                ort_arka_plan_max = float(np.mean(arka_plan_max_skorlar)) if arka_plan_max_skorlar else 0.0
                 ms_sahne_hibrit = (
                     float(np.median([r["ms"] for r in gecerli_sh]))
                     if sahne_hibrit_aktif
@@ -2817,17 +2938,9 @@ if aktif_veri_kaynagi is not None:
                                     else 0.25 * yk + 0.75 * etkin_s_k
                                 )
                         elif a_var_k:
-                            rk = (
-                                0.60 * yk + 0.15 * etkin_s_k + 0.15 * v_val + 0.10 * a_val
-                                if v_val is not None
-                                else 0.70 * yk + 0.20 * etkin_s_k + 0.10 * a_val
-                            )
+                            rk = 0.48 * yk + 0.37 * etkin_s_k + 0.15 * a_val
                         else:
-                            rk = (
-                                0.65 * yk + 0.18 * etkin_s_k + 0.17 * v_val
-                                if v_val is not None
-                                else 0.78 * yk + 0.22 * etkin_s_k
-                            )
+                            rk = 0.55 * yk + 0.45 * etkin_s_k
                     elif sh_k is not None:
                         sh_p = float(sh_k["prob"])
                         if a_var_k:
@@ -2855,10 +2968,11 @@ if aktif_veri_kaynagi is not None:
                             )
                     frame_risks_pct.append(round(rk * 100.0, 1))
 
-                # NİHAİ BİRLEŞİK KARAR FORMÜLÜ (SahneHibritAg hem yüzlü hem yüzsüz sahnede aktif; has_anatomy=False -> %0 Pasif)
+                # NİHAİ BİRLEŞİK KARAR FORMÜLÜ (Çoklu-yama arka plan + yüz + anatomi)
                 etkin_sahne_skoru = sahne_hibrit_skoru if sahne_hibrit_aktif else tam_gorsel_skoru
                 sahne_katman_etiket = "SahneHibritAg" if sahne_hibrit_aktif else "Sahne"
-                ana_ag = "%10 Ağırlık" if anatomi_vucut_el_var else "%0 (Pasif)"
+                ana_ag = "%15 Ağırlık" if anatomi_vucut_el_var else "%0 (Pasif)"
+                arka_plan_yama_var = len(arka_plan_max_skorlar) > 0
                 if yuz_var:
                     if sahne_oncelikli:
                         sebepler = []
@@ -2928,44 +3042,29 @@ if aktif_veri_kaynagi is not None:
                                     "Pasif (%0)",
                                 )
                     elif anatomi_vucut_el_var:
-                        if dis_ai_aktif:
-                            nihai_skor = (
-                                0.60 * yuz_skoru
-                                + 0.15 * etkin_sahne_skoru
-                                + 0.15 * ort_ai_dis
-                                + 0.10 * anatomi_skoru
-                            )
-                            formul_metin = (
-                                f"`Nihai = 0.60×Yüz(%{yuz_skoru*100:.1f}) + 0.15×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
-                                f"+ 0.15×DışViT(%{ort_ai_dis*100:.1f}) + 0.10×Anatomi(%{anatomi_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
-                            )
-                            yuz_ag, sahne_ag, dis_ag = "%60 Ağırlık", f"%15 ({sahne_katman_etiket})", "%15 Ağırlık"
-                        else:
-                            nihai_skor = (
-                                0.70 * yuz_skoru + 0.20 * etkin_sahne_skoru + 0.10 * anatomi_skoru
-                            )
-                            formul_metin = (
-                                f"`Nihai = 0.70×Yüz(%{yuz_skoru*100:.1f}) + 0.20×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
-                                f"+ 0.10×Anatomi(%{anatomi_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
-                            )
-                            yuz_ag, sahne_ag, dis_ag = "%70 Ağırlık", f"%20 ({sahne_katman_etiket})", "Pasif (%0)"
+                        nihai_skor = (
+                            0.60 * yuz_skoru + 0.25 * etkin_sahne_skoru + 0.15 * anatomi_skoru
+                        )
+                        formul_metin = (
+                            f"`Nihai = 0.60×Yüz(%{yuz_skoru*100:.1f}) + 0.25×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
+                            f"+ 0.15×Anatomi(%{anatomi_skoru*100:.1f}) = %{nihai_skor*100:.1f}`"
+                        )
+                        yuz_ag, sahne_ag, dis_ag, ana_ag = "%60 Ağırlık", f"%25 ({sahne_katman_etiket})", "Pasif (%0)", "%15 Ağırlık"
+                    elif not arka_plan_yama_var:
+                        # Yakin yuz kirpimi (arka plan yok): yuz uzmani baskin kalir (Face-Swap korunur)
+                        nihai_skor = 0.72 * yuz_skoru + 0.28 * etkin_sahne_skoru
+                        formul_metin = (
+                            f"`Nihai = 0.72×Yüz(%{yuz_skoru*100:.1f}) + 0.28×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
+                            f"= %{nihai_skor*100:.1f}`"
+                        )
+                        yuz_ag, sahne_ag, dis_ag = "%72 Ağırlık", f"%28 ({sahne_katman_etiket})", "Pasif (%0)"
                     else:
-                        if dis_ai_aktif:
-                            nihai_skor = (
-                                0.65 * yuz_skoru + 0.18 * etkin_sahne_skoru + 0.17 * ort_ai_dis
-                            )
-                            formul_metin = (
-                                f"`Nihai = 0.65×Yüz(%{yuz_skoru*100:.1f}) + 0.18×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
-                                f"+ 0.17×DışViT(%{ort_ai_dis*100:.1f}) = %{nihai_skor*100:.1f}`"
-                            )
-                            yuz_ag, sahne_ag, dis_ag = "%65 Ağırlık", f"%18 ({sahne_katman_etiket})", "%17 Ağırlık"
-                        else:
-                            nihai_skor = 0.78 * yuz_skoru + 0.22 * etkin_sahne_skoru
-                            formul_metin = (
-                                f"`Nihai = 0.78×Yüz(%{yuz_skoru*100:.1f}) + 0.22×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
-                                f"= %{nihai_skor*100:.1f}`"
-                            )
-                            yuz_ag, sahne_ag, dis_ag = "%78 Ağırlık", f"%22 ({sahne_katman_etiket})", "Pasif (%0)"
+                        nihai_skor = 0.65 * yuz_skoru + 0.35 * etkin_sahne_skoru
+                        formul_metin = (
+                            f"`Nihai = 0.65×Yüz(%{yuz_skoru*100:.1f}) + 0.35×{sahne_katman_etiket}(%{etkin_sahne_skoru*100:.1f}) "
+                            f"= %{nihai_skor*100:.1f}`"
+                        )
+                        yuz_ag, sahne_ag, dis_ag = "%65 Ağırlık", f"%35 ({sahne_katman_etiket})", "Pasif (%0)"
                 else:
                     if sahne_hibrit_aktif:
                         if anatomi_vucut_el_var:
@@ -3079,13 +3178,19 @@ if aktif_veri_kaynagi is not None:
                     + ms_mediapipe
                     + ms_ai_dis
                 )
-                # 5) GEMINI MULTİMODAL GÖRSEL ADLİ İNCELEME (0 MB yerel RAM — OOD Flux/Midjourney desteği)
+                # 5) GEMINI 2x2 MULTİMODAL GÖRSEL & ARKA PLAN ADLİ İNCELEME (0 MB yerel RAM)
                 if "gemini_gorsel_cache" not in st.session_state:
                     st.session_state["gemini_gorsel_cache"] = {}
                 if veri_hash not in st.session_state["gemini_gorsel_cache"]:
                     hedef_g_kare = tam_kareler[0] if tam_kareler else None
                     st.session_state["gemini_gorsel_cache"][veri_hash] = (
-                        gemini_gorsel_adli_analiz(hedef_g_kare) if hedef_g_kare is not None else None
+                        gemini_gorsel_adli_analiz(
+                            hedef_g_kare,
+                            face_boxes=ilk_kare_yuz_kutulari,
+                            bg_patches=ilk_kare_bg_yamalar,
+                        )
+                        if hedef_g_kare is not None
+                        else None
                     )
                 gemini_gorsel = st.session_state["gemini_gorsel_cache"].get(veri_hash)
                 gemini_gorsel_aktif = gemini_gorsel is not None
@@ -3098,6 +3203,7 @@ if aktif_veri_kaynagi is not None:
                     and (not video_hibrit["is_hybrid"])
                     and (nihai_skor < 0.50)
                 )
+                sahne_yuksek_anomali = False
                 gemini_ood_tetiklendi = bool(
                     gemini_gorsel_aktif
                     and (gemini_gorsel_skor >= 0.60)
@@ -3110,6 +3216,7 @@ if aktif_veri_kaynagi is not None:
                     and (0.40 <= gemini_gorsel_skor < 0.60)
                     and (not video_hibrit["is_hybrid"])
                     and (not anatomi_kismi_manipulasyon)
+                    and (not sahne_yuksek_anomali)
                     and (nihai_skor < 0.50)
                 )
                 baz_skor = nihai_skor
@@ -3143,6 +3250,15 @@ if aktif_veri_kaynagi is not None:
                     formul_metin = (
                         f"`Adaptif Difüzyon Füzyonu = 0.20×Temel(%{baz_skor*100:.1f}) "
                         f"+ 0.80×GeminiGörsel(%{gemini_gorsel_skor*100:.1f}) = %{nihai_skor*100:.1f}`"
+                    )
+                elif sahne_yuksek_anomali:
+                    baz_skor = nihai_skor
+                    nihai_skor = float(
+                        np.clip(max(baz_skor, 0.25 * baz_skor + 0.75 * etkin_arka_plan_zirve), 0.0, 1.0)
+                    )
+                    formul_metin = (
+                        f"`Adaptif Arka Plan Füzyonu = 0.25×Temel(%{baz_skor*100:.1f}) "
+                        f"+ 0.75×ArkaPlanZirve(%{etkin_arka_plan_zirve*100:.1f}) = %{nihai_skor*100:.1f}`"
                     )
                 elif gemini_supheli:
                     baz_skor = nihai_skor
@@ -3835,8 +3951,8 @@ if aktif_veri_kaynagi is not None:
                             delta_color="inverse" if sahne_hibrit_skoru >= 0.5 else "off",
                         )
                         st.caption(
-                            f"Süre: {ms_sahne_hibrit:.1f} ms | SRM+RGB: %{ort_gate_srm_rgb*100:.1f} | "
-                            f"2B FFT+ELA: %{ort_gate_sinyal*100:.1f} | Tam ELA: {ort_tam_ela:.2f}"
+                            f"Süre: {ms_sahne_hibrit:.1f} ms | Arka Plan Yama Maks: %{ort_arka_plan_max*100:.1f} | "
+                            f"SRM+RGB: %{ort_gate_srm_rgb*100:.1f} | 2B FFT+ELA: %{ort_gate_sinyal*100:.1f} | ELA: {ort_tam_ela:.2f}"
                         )
                     else:
                         st.metric(
@@ -3872,16 +3988,16 @@ if aktif_veri_kaynagi is not None:
                         st.caption(f"`{GENEL_AI_MODEL}` ({ms_ai_dis:.1f} ms/kare)")
                     else:
                         st.metric(
-                            "3. Dış Referans Model",
-                            "Pasif",
-                            BULUT_DIS_MODEL_ETIKET,
+                            "3. Görsel & Arka Plan Adli",
+                            "Beklemede",
+                            "API Yanıtı Yok",
                             delta_color="off",
                         )
                         vis_err = GEMINI_SON_HATA.get("vis_last")
                         if vis_err:
-                            st.caption(f"Bulut koruması aktif • Gemini Görsel tanı: `{vis_err}`")
+                            st.caption(f"2×2 Adli Kolaj tanı: `{vis_err}`")
                         else:
-                            st.caption("Bulut (~1 GB RAM) koruması: Ağırlık özgün yerel katmanlara aktarıldı.")
+                            st.caption("Yerel çoklu-yama SahneHibritAg + yüz modelleriyle karar üretildi.")
                 with mcols[3]:
                     if anatomi_vucut_el_var:
                         st.metric(
