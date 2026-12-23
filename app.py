@@ -873,19 +873,20 @@ gemini_hazir = bool(_gemini_api_key_al())
 gc.collect()
 
 
-def _guvenli_anatomi_analiz(img_bgr: np.ndarray) -> Dict[str, Any]:
-    """MediaPipe hata verirse veya yüklü değilse çökmeden pasif (%0 ağırlık) döndürür."""
+def _guvenli_anatomi_analiz(img_bgr: np.ndarray, face_boxes=None) -> Dict[str, Any]:
+    """MediaPipe veya YuNet üst-gövde/göğüs yedek analizini güvenli biçimde çalıştırır."""
     try:
-        return anatomi_analiz_et(img_bgr, pose_lm, hand_lm)
+        return anatomi_analiz_et(img_bgr, pose_lm, hand_lm, face_boxes=face_boxes)
     except Exception:
         return {
             "anatomi_skoru": 0.0,
             "has_anatomy": False,
             "pose_bulundu": False,
             "el_sayisi": 0,
+            "manipule_bolge": "",
             "ms_anatomi": 0.0,
             "durum": "%0.0 / Tespit Yok (Pasif)",
-            "detaylar": ["MediaPipe anatomi katmanı bu ortamda pasif (%0 ağırlık)."],
+            "detaylar": ["Anatomi katmanı bu ortamda pasif (%0 ağırlık)."],
             "cizim_rgb": cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB),
         }
 
@@ -1841,11 +1842,13 @@ def gemini_gorsel_adli_analiz(
         "Düz çevrilmiş halde bile harfler bozuk, erimiş, anlamsız veya tutarsızsa bu güçlü AI üretim kanıtıdır.\n"
         "2) ARKA PLAN NESNE TESTİ: Panel 3'te raf, figür, bitki, duvar çizgisi, perde kıvrımı ve gölge tutarlılığını incele.\n"
         "3) CİLT & SAÇ SINIRI TESTİ: Panel 4'te sentetik pürüzsüzlük, yapay düşük-ışık yumuşaması, saç tellerinin duvara erimesi ve göz ışık yansıması asimetrisine bak.\n"
-        "4) ANATOMİ/DÜZENLEME TESTİ: Orantısız vücut/el veya bölgesel AI düzenleme izi var mı bak.\n"
-        "Kalibrasyon: Gerçek doğal kamera fotoğrafı (yazılar düzgün, doğal kusurlar/doku) -> 5-35; "
-        "şüpheli/belirsiz -> 40-58; belirgin AI üretimi veya bozuk arka plan yazısı/nesnesi -> 65-98.\n"
+        "4) TÜM VÜCUT ANATOMİ/DÜZENLEME TESTİ: Yalnızca yüze veya tek bir yere değil TÜM VÜCUDA bak — "
+        "yüz, boyun, omuz, kol uzunluğu, el/parmak sayısı ve bükümü, göğüs/üst gövde, bel/kalça, bacak ve duruş oranları. "
+        "Hangi bölgede abartılı büyütme, deformasyon, ekstra/eksik parmak veya bölgesel AI düzenleme (inpainting) varsa onu tam adıyla manipule_bolge alanına yaz.\n"
+        "Kalibrasyon: Gerçek doğal kamera fotoğrafı (yazılar düzgün, doğal vücut oranları ve cilt dokusu) -> 5-35; "
+        "şüpheli/belirsiz -> 40-58; belirgin AI üretimi veya bölgesel vücut/arka plan manipülasyonu -> 65-98.\n"
         "SADECE geçerli JSON döndür: "
-        '{"ai_risk_pct": <0-100 sayi>, "bulgular": ["kisa bulgu 1", "kisa bulgu 2"], "ozet": "1 cumle Turkce ozet"}'
+        '{"ai_risk_pct": <0-100 sayi>, "manipule_bolge": "<Yok | Yüz | Üst Gövde / Göğüs | El / Parmak / Kol | Bel / Kalça / Bacak | Tüm Vücut | Arka Plan | Tüm Görsel>", "bulgular": ["kisa bulgu 1", "kisa bulgu 2"], "ozet": "1 cumle Turkce ozet"}'
     )
     aday_modeller = [m for m in GEMINI_VISION_MODELS if _GEMINI_ATLA.get(m, 0.0) <= time.time()]
     if not aday_modeller:
@@ -1906,11 +1909,15 @@ def gemini_gorsel_adli_analiz(
             risk_val = float(np.clip(float(veri.get("ai_risk_pct", 0.0)), 0.0, 100.0))
             bulgular = [str(b).strip() for b in (veri.get("bulgular") or []) if str(b).strip()][:4]
             ozet_txt = str(veri.get("ozet") or "").strip()
+            m_bolge = str(veri.get("manipule_bolge") or "").strip()
+            if m_bolge.lower() in ("yok", "none", "null", "-"):
+                m_bolge = ""
             return (
                 model_adi,
                 {
                     "ai_risk_pct": round(risk_val, 1),
                     "prob": round(risk_val / 100.0, 4),
+                    "manipule_bolge": m_bolge,
                     "bulgular": bulgular,
                     "ozet": ozet_txt,
                     "model": model_adi,
@@ -2420,6 +2427,12 @@ st.markdown(
 dis_vit_sb_satir = (
     "<li><b>2×2 Görsel &amp; Arka Plan Adli Motoru (0 MB RAM):</b> Tam kare + ayna çevrilmiş yazı okuması + 1:1 arka plan detay + 1:1 yüz/saç sınırı incelemesi.</li>"
 )
+_mp_err_raw = str(getattr(_anatomi_modul, "MEDIAPIPE_SON_HATA", "") or "")[:45]
+_mp_durum_txt = (
+    "Hazır (Tam Vücut + El)"
+    if (pose_lm or hand_lm)
+    else (f"YuNet Yedek Aktif ({html_lib.escape(_mp_err_raw)})" if _mp_err_raw else "YuNet Yedek Aktif")
+)
 st.sidebar.markdown(
     f"""
     <div class="sb-card">
@@ -2427,7 +2440,7 @@ st.sidebar.markdown(
       <div><b>Aktif Donanım:</b> {html_lib.escape(donanim_kisa)}</div>
       <div><b>CiftDalliHibritAgV2 (Yüz):</b> {'Hazır (c23 & c40)' if hibrit_v2_hazir else 'Bekleniyor'}</div>
       <div><b>SahneHibritAg (Arka Plan/Sahne):</b> {'Hazır (Çoklu-Yama)' if sahne_hibrit_model is not None else 'Çevrimdışı'}</div>
-      <div><b>MediaPipe Pose/Hands:</b> {'Hazır' if (pose_lm or hand_lm) else 'Çevrimdışı (Nötr)'}</div>
+      <div><b>Anatomi (Tam Vücut/El):</b> {_mp_durum_txt}</div>
       <div><b>Gemini 2×2 Görsel &amp; Jüri:</b> {'API Anahtarı Yüklü' if gemini_hazir else 'Yerel Akademik Motor'}</div>
     </div>
     <div class="sb-card">
@@ -2811,8 +2824,20 @@ if aktif_veri_kaynagi is not None:
                     else 0.5
                 )
 
-                # 3) MEDIAPIPE ANATOMİ KATMANI (TRY/EXCEPT GÜVENLİ — has_anatomy=False ise %0 Pasif)
-                anatomi_analizler = [_guvenli_anatomi_analiz(f) for f in tam_kareler]
+                # 3) MEDIAPIPE + YUNET ÜST-GÖVDE/GÖĞÜS ANATOMİ KATMANI (Bulutta MediaPipe pasifse YuNet yedek devreye girer)
+                anatomi_analizler = [
+                    _guvenli_anatomi_analiz(
+                        k_rec["ham"],
+                        face_boxes=[f["bbox"] for f in (k_rec.get("faces") or []) if f.get("bbox")],
+                    )
+                    for k_rec in kare_kayitlari
+                ]
+                anatomi_bolgeler = [
+                    str(a.get("manipule_bolge") or "").strip()
+                    for a in anatomi_analizler
+                    if str(a.get("manipule_bolge") or "").strip()
+                ]
+                anatomi_manipule_bolge = anatomi_bolgeler[0] if anatomi_bolgeler else ""
                 anatomi_aktif_kareler = [
                     float(a["anatomi_skoru"])
                     for a in anatomi_analizler
@@ -3346,13 +3371,17 @@ if aktif_veri_kaynagi is not None:
                 )
 
             # --- 1) EN TEPE: TEK BAKIŞTA NİHAİ SONUÇ KARTI (3 DURUMLU: GERÇEK / KISMİ HİBRİT / SAHTE) ---
+            tespit_edilen_bolge = anatomi_manipule_bolge or (
+                str(gemini_gorsel.get("manipule_bolge") or "").strip() if gemini_gorsel_aktif else ""
+            )
             if anatomi_kismi_manipulasyon:
                 v_banner_cls = "verdict-hybrid"
-                v_baslik_txt = "⚠️ KISMİ / BÖLGESEL ANATOMİK MANİPÜLASYON TESPİT EDİLDİ"
+                bolge_etiket = tespit_edilen_bolge or "Üst Gövde / Göğüs"
+                v_baslik_txt = f"⚠️ KISMİ / BÖLGESEL ANATOMİK MANİPÜLASYON ({bolge_etiket.upper()})"
                 v_alt_txt = (
-                    f"Yüz ve arka plan katmanları doğal kamera profili gösterse de üst gövde/anatomi analizinde "
-                    f"yüksek oran ve doku anomalisi (%{anatomi_skoru*100:.1f}) saptanmıştır; görüntüde bölgesel "
-                    f"yapay zekâ düzenlemesi (inpainting / vücut oran manipülasyonu) şüphesi bulunmaktadır."
+                    f"Yüz ve arka plan katmanları doğal görünse de '{bolge_etiket}' bölgesinde yüksek oran ve "
+                    f"doku anomalisi (%{anatomi_skoru*100:.1f}) saptandı; bu bölgede yapay zekâ ile büyütme veya "
+                    f"bölgesel düzenleme (inpainting) şüphesi bulunmaktadır."
                 )
                 guven_yuzde = anatomi_skoru * 100.0
                 v_stat_lbl = "Anatomik Anomali"
@@ -3367,8 +3396,16 @@ if aktif_veri_kaynagi is not None:
                 v_stat_lbl = "Zirve Kare Riski"
             elif sahte_mi:
                 v_banner_cls = "verdict-fake"
-                v_baslik_txt = "🚨 SONUÇ: YAPAY ZEKÂ / DEEPFAKE İZİ TESPİT EDİLDİ"
-                v_alt_txt = "Modellerimiz bu görüntüde yapay zekâ üretimi veya yüz değiştirme (deepfake) izleri belirledi."
+                v_baslik_txt = (
+                    f"🚨 SONUÇ: YAPAY ZEKÂ / DEEPFAKE İZİ ({tespit_edilen_bolge.upper()})"
+                    if tespit_edilen_bolge
+                    else "🚨 SONUÇ: YAPAY ZEKÂ / DEEPFAKE İZİ TESPİT EDİLDİ"
+                )
+                v_alt_txt = (
+                    f"Özellikle '{tespit_edilen_bolge}' bölgesinde yapay zekâ üretimi, oran büyütme veya deepfake izleri belirlendi."
+                    if tespit_edilen_bolge
+                    else "Modellerimiz bu görüntüde yapay zekâ üretimi veya yüz değiştirme (deepfake) izleri belirledi."
+                )
                 guven_yuzde = nihai_skor * 100.0
                 v_stat_lbl = "Sahtelik Olasılığı"
             elif gemini_supheli:
@@ -3376,8 +3413,9 @@ if aktif_veri_kaynagi is not None:
                 v_baslik_txt = "⚠️ SONUÇ: ŞÜPHELİ / SINIR BÖLGE (AI Filtre veya Yeni Nesil Difüzyon Olasılığı)"
                 v_alt_txt = (
                     f"Yerel modeller düşük risk (%{baz_skor*100:.1f}) verse de Gemini görsel adli incelemesi "
-                    f"şüpheli yapay zekâ / filtre izleri (%{gemini_gorsel_skor*100:.1f}) tespit etti; "
-                    f"görüntünün manuel olarak incelenmesi önerilir."
+                    f"şüpheli yapay zekâ / filtre izleri (%{gemini_gorsel_skor*100:.1f}) tespit etti"
+                    + (f" (Odak bölge: {tespit_edilen_bolge})" if tespit_edilen_bolge else "")
+                    + "; görüntünün manuel olarak incelenmesi önerilir."
                 )
                 guven_yuzde = nihai_skor * 100.0
                 v_stat_lbl = "Birleşik Şüphe Skoru"
@@ -4084,7 +4122,7 @@ if aktif_veri_kaynagi is not None:
                         st.markdown("**Tam Görsel (224×224 Sahne)**")
                         gorsel(
                             cv2.cvtColor(t_analiz["tam_224"], cv2.COLOR_BGR2RGB),
-                            caption=f"ai_q95=%{t_analiz['p_q95']*100:.1f}, ai_q40=%{t_analiz['p_q40']*100:.1f}",
+                            caption=f"SahneHibritAg=%{sahne_hibrit_skoru*100:.1f} | Arka Plan Maks=%{ort_arka_plan_max*100:.1f}",
                         )
                 with bcols[1]:
                     st.markdown("**Tam Görsel 2B FFT Spektrumu**")

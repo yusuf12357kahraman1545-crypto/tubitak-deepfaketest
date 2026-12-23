@@ -19,8 +19,14 @@ HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
 VisionRunningMode = mp.tasks.vision.RunningMode
 
 
+MEDIAPIPE_SON_HATA = ""
+
+
 def mediapipe_modelleri_yukle():
+    global MEDIAPIPE_SON_HATA
+    MEDIAPIPE_SON_HATA = ""
     pose_lm, hand_lm = None, None
+    hatalar = []
     cpu_delegate = getattr(getattr(BaseOptions, "Delegate", None), "CPU", None)
 
     def _base_opts(yol: str):
@@ -46,7 +52,7 @@ def mediapipe_modelleri_yukle():
                 min_pose_presence_confidence=0.50,
             )
             pose_lm = PoseLandmarker.create_from_options(pose_opts)
-        except Exception:
+        except Exception as e1:
             try:
                 pose_opts = PoseLandmarkerOptions(
                     base_options=BaseOptions(model_asset_path=POSE_MODEL_YOL),
@@ -56,7 +62,8 @@ def mediapipe_modelleri_yukle():
                     min_pose_presence_confidence=0.50,
                 )
                 pose_lm = PoseLandmarker.create_from_options(pose_opts)
-            except Exception:
+            except Exception as e2:
+                hatalar.append(f"pose:{str(e2)[:70]}")
                 pose_lm = None
     if os.path.exists(HAND_MODEL_YOL):
         try:
@@ -68,7 +75,7 @@ def mediapipe_modelleri_yukle():
                 min_hand_presence_confidence=0.60,
             )
             hand_lm = HandLandmarker.create_from_options(hand_opts)
-        except Exception:
+        except Exception as e3:
             try:
                 hand_opts = HandLandmarkerOptions(
                     base_options=BaseOptions(model_asset_path=HAND_MODEL_YOL),
@@ -78,8 +85,11 @@ def mediapipe_modelleri_yukle():
                     min_hand_presence_confidence=0.60,
                 )
                 hand_lm = HandLandmarker.create_from_options(hand_opts)
-            except Exception:
+            except Exception as e4:
+                hatalar.append(f"hand:{str(e4)[:70]}")
                 hand_lm = None
+    if hatalar:
+        MEDIAPIPE_SON_HATA = " | ".join(hatalar)[:140]
     return pose_lm, hand_lm
 
 
@@ -354,38 +364,132 @@ def _ust_govde_oran_ve_doku_analiz(rgb_arr: np.ndarray, nose, l_ear, r_ear, l_sh
     return alt_skorlar, detaylar
 
 
-def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
-    """MediaPipe Pose ve Hands ile tam govde (omuz-kalca-kol), ust govde/portre
-    (bas-omuz-govde orani ve doku tutarliligi) ve el/parmak oranlarini inceleyerek
-    [0, 1] arasinda Anatomik Anomali Skoru ve milisaniye (ms) cikarim suresi uretir."""
+def _yunet_ust_govde_yedek_analiz(rgb_arr: np.ndarray, face_box, cizim_rgb: np.ndarray):
+    """MediaPipe bulutta cevrimdisi oldugunda (veya yalnizca portre/ust govde gorundugunde)
+    YuNet yuz kutusunu referans alarak boyun-altindaki ust govde / gogus bolgesinde
+    abartili oran, baskin cilt hacmi ve yuz-govde doku/parlaklik tutarsizligini olcer."""
+    h, w = rgb_arr.shape[:2]
+    try:
+        fx1, fy1, fx2, fy2 = [int(round(float(v))) for v in face_box[:4]]
+    except Exception:
+        return [], [], ""
+    fw, fh = max(1, fx2 - fx1), max(1, fy2 - fy1)
+    # Yakin yuz kirpimlarinda (ornegin 224x224) govde gorunmedigi icin pasif kal
+    if min(h, w) < 260 or (h - fy2) < int(round(0.60 * fh)) or fw < 36 or fh < 40:
+        return [], [], ""
+
+    cx1 = int(max(0, round(fx1 - 1.05 * fw)))
+    cx2 = int(min(w, round(fx2 + 1.05 * fw)))
+    cy1 = int(min(h, round(fy2 + 0.12 * fh)))
+    cy2 = int(min(h, round(fy2 + 1.85 * fh)))
+    if (cx2 - cx1) < 40 or (cy2 - cy1) < 40:
+        return [], [], ""
+
+    bgr_tmp = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2BGR)
+    ycrcb = cv2.cvtColor(bgr_tmp, cv2.COLOR_BGR2YCrCb)
+    hsv = cv2.cvtColor(bgr_tmp, cv2.COLOR_BGR2HSV)
+    m_y = cv2.inRange(ycrcb, np.array([60, 135, 85], dtype=np.uint8), np.array([255, 175, 130], dtype=np.uint8))
+    m_h = cv2.inRange(hsv, np.array([0, 25, 70], dtype=np.uint8), np.array([22, 180, 255], dtype=np.uint8))
+    skin = cv2.bitwise_and(m_y, m_h)
+
+    face_roi_ycrcb = ycrcb[max(0, fy1) : min(h, fy2), max(0, fx1) : min(w, fx2)]
+    face_skin_init = skin[max(0, fy1) : min(h, fy2), max(0, fx1) : min(w, fx2)]
+    if int((face_skin_init > 0).sum()) >= 150:
+        f_cr = float(np.median(face_roi_ycrcb[:, :, 1][face_skin_init > 0]))
+        f_cb = float(np.median(face_roi_ycrcb[:, :, 2][face_skin_init > 0]))
+        # Kisinin gercek yuz ten rengine yakin pikselleri sec (bej duvar/tisort yanlis pozitifini engeller)
+        ton_esles = (
+            (np.abs(ycrcb[:, :, 1].astype(np.float32) - f_cr) <= 10.0)
+            & (np.abs(ycrcb[:, :, 2].astype(np.float32) - f_cb) <= 10.0)
+        )
+        skin = ((skin > 0) & ton_esles).astype(np.uint8) * 255
+
+    gray = cv2.cvtColor(rgb_arr, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    blur = cv2.GaussianBlur(gray, (9, 9), 0)
+    sq_blur = cv2.GaussianBlur(gray * gray, (9, 9), 0)
+    local_std = np.sqrt(np.maximum(0.0, sq_blur - blur * blur))
+    smooth_skin = ((skin > 0) & (local_std < 18.0)).astype(np.uint8) * 255
+
+    face_mask = smooth_skin[max(0, fy1) : min(h, fy2), max(0, fx1) : min(w, fx2)]
+    chest_mask = smooth_skin[cy1:cy2, cx1:cx2]
+    face_px = int((face_mask > 0).sum())
+    chest_px = int((chest_mask > 0).sum())
+    if face_px < 200 or chest_px < 300:
+        return [], [], ""
+
+    alt_skorlar = []
+    detaylar = []
+    manipule_bolge = ""
+
+    face_box_area = max(1, fw * fh)
+    chest_face_ratio = chest_px / float(face_px)
+    num_l, _, stats, _ = cv2.connectedComponentsWithStats(chest_mask)
+    largest_cc = int(stats[1:, cv2.CC_STAT_AREA].max()) if num_l > 1 else 0
+    cc_face_ratio = largest_cc / float(face_box_area)
+
+    s_hacim1 = _aralik_anomali(chest_face_ratio, 0.0, 1.35, 0.65)
+    s_hacim2 = _aralik_anomali(cc_face_ratio, 0.0, 0.68, 0.45)
+    s_hacim = float(np.clip(max(s_hacim1, s_hacim2), 0.0, 1.0))
+    if s_hacim < 0.35:
+        return [], [], ""
+    alt_skorlar.append(s_hacim)
+    detaylar.append(
+        f"Göğüs / üst gövde hacim oranı: {chest_face_ratio:.2f}× (baskın bölge: {cc_face_ratio:.2f}×, anomali: %{s_hacim*100:.0f})"
+    )
+    cv2.rectangle(cizim_rgb, (cx1, cy1), (cx2, cy2), (245, 158, 11) if s_hacim >= 0.5 else (56, 189, 248), 2)
+
+    lap = np.abs(cv2.Laplacian(gray, cv2.CV_32F))
+    face_lap = float(lap[max(0, fy1) : min(h, fy2), max(0, fx1) : min(w, fx2)][face_mask > 0].mean())
+    chest_lap = float(lap[cy1:cy2, cx1:cx2][chest_mask > 0].mean())
+    if face_lap > 1.0:
+        lap_ratio = chest_lap / face_lap
+        s_doku = _aralik_anomali(lap_ratio, 0.65, 1.30, 0.45)
+        v_ch = hsv[cy1:cy2, cx1:cx2, 2]
+        spec_ratio = float(((v_ch > 215) & (chest_mask > 0)).sum() / max(chest_px, 1))
+        s_parlak = _aralik_anomali(spec_ratio, 0.0, 0.16, 0.18)
+        s_yuzey = float(np.clip(max(s_doku, s_parlak), 0.0, 1.0))
+        if s_yuzey > 0.0:
+            alt_skorlar.append(s_yuzey)
+            detaylar.append(
+                f"Göğüs / üst gövde doku-parlaklık tutarsızlığı: doku×{lap_ratio:.2f}, parlaklık %{spec_ratio*100:.1f} (anomali: %{s_yuzey*100:.0f})"
+            )
+
+    if s_hacim >= 0.45:
+        manipule_bolge = "Üst Gövde / Göğüs"
+        detaylar.append(
+            "Bölgesel tespit: Üst gövde / göğüs bölgesinde abartılı hacim veya yapay doku/parlaklık manipülasyonu şüphesi."
+        )
+    return alt_skorlar, detaylar, manipule_bolge
+
+
+def anatomi_analiz_et(img_bgr, pose_lm, hand_lm, face_boxes=None):
+    """MediaPipe Pose ve Hands (ve bulutta cevrimdisiysa YuNet ust-govde yedek analizi) ile
+    tam govde, ust govde/gogus orani-doku tutarliligi ve el/parmak oranlarini inceleyerek
+    [0, 1] arasinda Anatomik Anomali Skoru, manipule bolge etiketi ve ms suresi uretir."""
     t0 = time.perf_counter()
     rgb_arr = _bgr_to_rgb_uint8(img_bgr)
     h, w = rgb_arr.shape[:2]
     cizim_rgb = rgb_arr.copy()
-
-    if pose_lm is None and hand_lm is None:
-        return _pasif_anatomi_sonuc(
-            cizim_rgb, t0, "MediaPipe anatomi modelleri pasif — anatomi katmanı devre dışı (%0 ağırlık)."
-        )
-
-    try:
-        mp_img = mp.Image(
-            image_format=mp.ImageFormat.SRGB,
-            data=np.ascontiguousarray(rgb_arr, dtype=np.uint8),
-        )
-    except Exception:
-        return _pasif_anatomi_sonuc(
-            cizim_rgb, t0, "MediaPipe görüntü sarmalama uyumsuzluğu — anatomi katmanı güvenli pasif (%0 ağırlık)."
-        )
 
     alt_skorlar = []
     detaylar = []
     pose_bulundu = False
     pose_modu = "yok"
     el_sayisi = 0
+    manipule_bolge = ""
+
+    mp_img = None
+    if pose_lm is not None or hand_lm is not None:
+        try:
+            mp_img = mp.Image(
+                image_format=mp.ImageFormat.SRGB,
+                data=np.ascontiguousarray(rgb_arr, dtype=np.uint8),
+            )
+        except Exception:
+            mp_img = None
 
     # 1) POSE (Tam Govde VEYA Ust Govde/Portre — kare-ici + gorunurluk dogrulamali)
-    if pose_lm is not None:
+    if pose_lm is not None and mp_img is not None:
         try:
             pose_res = pose_lm.detect(mp_img)
         except Exception:
@@ -520,7 +624,7 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
                             detaylar.append(f"Sol–Sağ üst kol farkı: %{fark_ust*100:.1f} (anomali: %{s_uk*100:.0f})")
 
     # 2) HANDS (El ve Parmak Oran Tutarliligi — el guveni >= 0.65 + yumruk/bukulu parmak filtresi)
-    if hand_lm is not None:
+    if hand_lm is not None and mp_img is not None:
         try:
             hand_res = hand_lm.detect(mp_img)
         except Exception:
@@ -574,16 +678,40 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
                     f"El #{el_sayisi} (güven %{h_score*100:.0f}) parmak/avuç oranı: {ort_parmak_avuc:.2f} (anomali: %{s_el*100:.0f})"
                 )
 
+    # 3) YUNET UST-GOVDE / GOGUS YEDEK ANALIZI (MediaPipe bulutta pasifse veya pose bulamadiysa)
+    if (not pose_bulundu) and face_boxes:
+        y_skorlar, y_detaylar, y_bolge = _yunet_ust_govde_yedek_analiz(rgb_arr, face_boxes[0], cizim_rgb)
+        if y_skorlar:
+            pose_bulundu = True
+            pose_modu = "ust_govde_yunet"
+            alt_skorlar.extend(y_skorlar)
+            detaylar.extend(y_detaylar)
+            if y_bolge:
+                manipule_bolge = y_bolge
+
     ms_anatomi = (time.perf_counter() - t0) * 1000.0
     has_anatomy = bool(pose_bulundu or el_sayisi > 0)
     pose_etiket = (
         "Tam Gövde"
         if pose_modu == "tam_govde"
-        else ("Üst Gövde" if pose_modu == "ust_govde" else "Yok")
+        else (
+            "Üst Gövde (Portre/Göğüs)"
+            if pose_modu in ("ust_govde", "ust_govde_yunet")
+            else "Yok"
+        )
     )
     if has_anatomy and alt_skorlar:
         anatomi_skoru = float(np.clip(0.65 * max(alt_skorlar) + 0.35 * float(np.mean(alt_skorlar)), 0.0, 1.0))
-        durum = f"Pose: {pose_etiket} | El: {el_sayisi} adet ({len(alt_skorlar)} oran ölçüldü)"
+        if not manipule_bolge and anatomi_skoru >= 0.50:
+            if el_sayisi > 0 and any("parmak/avuç" in d.lower() for d in detaylar):
+                manipule_bolge = "El / Parmak"
+            elif pose_modu == "tam_govde":
+                manipule_bolge = "Tam Vücut / Oran"
+            else:
+                manipule_bolge = "Üst Gövde / Göğüs"
+        durum = f"Pose: {pose_etiket} | El: {el_sayisi} adet ({len(alt_skorlar)} oran ölçüldü)" + (
+            f" | Bölge: {manipule_bolge}" if manipule_bolge else ""
+        )
     elif has_anatomy:
         anatomi_skoru = 0.0
         durum = f"Pose: {pose_etiket} | El: {el_sayisi} adet (%0.0 anomali)"
@@ -599,6 +727,7 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm):
         "pose_bulundu": pose_bulundu,
         "pose_modu": pose_modu,
         "el_sayisi": el_sayisi,
+        "manipule_bolge": manipule_bolge,
         "ms_anatomi": float(ms_anatomi),
         "durum": durum,
         "detaylar": detaylar,
