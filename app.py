@@ -2464,8 +2464,8 @@ st.sidebar.markdown(
       </ul>
     </div>
     <div class="sb-warn">
-      <b>Bilimsel Kapsam Notu:</b> Ana bilimsel bulgularımız 2×2 yüz deneyleri, E1–E5 doğrulama testleri ve Celeb-DF v2 dış testidir.
-      Tam görsel, dış model harmanlaması ve anatomi katmanları canlı gösterim için deneysel genişletmedir. Sonuç kesin hüküm değildir.
+      <b>Bilimsel Kapsam &amp; Etik/KVKK Notu:</b> Ana bilimsel bulgularımız 2×2 yüz deneyleri, E1–E5 doğrulama testleri ve Celeb-DF v2 dış testidir.
+      Yüklenen görseller/videolar kalıcı olarak saklanmaz; müstehcen, çıplaklık içeren veya rıza dışı mahrem içerik yüklemek yasaktır ve tüm hukuki sorumluluk kullanıcıya aittir. Sonuç kesin hüküm değildir.
     </div>
     """,
     unsafe_allow_html=True,
@@ -2479,13 +2479,47 @@ def _ornek_bul(dosya_adi, fallback_glob):
     return sorted(glob.glob(fallback_glob))
 
 
+# --- KVKK AYDINLATMA, ETİK KULLANIM VE SORUMLULUK REDDİ (ZORUNLU ONAY) ---
+with st.expander(
+    "⚖️ KVKK Aydınlatma, Etik Kullanım Politikası ve Sorumluluk Reddi (Yükleme Öncesi Okuyunuz)",
+    expanded=False,
+):
+    st.markdown(
+        """
+        **1. Gizlilik ve Veri Saklamama (6698 Sayılı KVKK):**
+        Bu platforma yüklenen hiçbir fotoğraf, video, yüz/vücut görseli, biyometrik veri veya dosya adı sunucuda veya veritabanında **kalıcı olarak saklanmaz**. Dosyalar yalnızca geçici bellek (RAM) üzerinde anlık analiz edilir ve işlem tamamlandığında bellekten silinir. Anonim sergi günlüğüne yalnızca sayısal risk skorları ve işlem süresi kaydedilir.
+
+        **2. Yasaklı ve Etik Dışı İçerikler:**
+        Müstehcen, çıplaklık veya cinsel içerik barındıran, rıza dışı mahrem (ör. *deepnude* / özel hayat ihlali), 18 yaş altı bireylere (çocuklara) ait, kişilik haklarını ihlal eden veya Türkiye Cumhuriyeti yasalarına aykırı herhangi bir görsel/video yüklemek **kesinlikle yasaktır**.
+
+        **3. Kullanıcının Hukuki ve Cezai Sorumluluğu (Sorumluluk Reddi):**
+        Sisteme yüklenen tüm içeriklerin üçüncü kişilerin açık rızasına uygunluğu, telif hakları, 6698 sayılı KVKK ve 5237 sayılı Türk Ceza Kanunu kapsamındaki tüm hukuki ve cezai sorumluluğu **münhasıran içeriği yükleyen kullanıcıya aittir**. Proje ekibi, danışmanlar ve geliştiriciler, kullanıcıların yüklediği içeriklerden veya sistem çıktılarının kötüye kullanımından doğabilecek hiçbir sorumluluğu kabul etmez.
+
+        **4. Üçüncü Taraf Yapay Zekâ Servisi Notu:**
+        Canlı uzman yorumu ve görsel adli değerlendirme özelliği etkin olduğunda, teknik telemetri verileri (ve multimodal inceleme kapsamında geçici görsel verisi) yalnızca anlık yanıt üretmek amacıyla Google AI Studio (Gemini API) üzerinden işlenir ve tarafımızca depolanmaz.
+
+        **5. Bilimsel Amaç ve Kesin Hüküm Olmama:**
+        Bu uygulama TÜBİTAK 2204-A Lise Öğrencileri Araştırma Projeleri Yarışması kapsamında geliştirilmiş akademik bir araştırma ve karar destek prototipidir; ürettiği olasılık skorları hukuki delil veya kesin hüküm niteliği taşımaz.
+        """
+    )
+
+kvkk_etik_onay = st.checkbox(
+    "⚖️ KVKK Aydınlatma, Etik Kullanım Politikası ve Sorumluluk Reddi metnini okudum; yükleyeceğim içeriğin müstehcen/çıplaklık içeren, yasa dışı veya rıza dışı mahrem bir materyal olmadığını ve tüm hukuki sorumluluğun tarafıma ait olduğunu kabul ediyorum.",
+    value=False,
+    key="kvkk_etik_onay_cb",
+)
+
 # --- DOSYA YÜKLEYİCİ + HAZIR ÖRNEK SEÇİCİ ---
 up_col1, up_col2 = st.columns([3, 2], gap="medium")
 with up_col1:
     yuklenen = st.file_uploader(
         "Fotoğraf (.jpg, .png, .webp — yüzlü veya yüzsüz) ya da video (.mp4, .avi, .mov) yükleyin",
         type=["jpg", "jpeg", "png", "webp", "mp4", "avi", "mov"],
+        disabled=not kvkk_etik_onay,
+        help="Dosya yükleyebilmek için önce yukarıdaki KVKK ve Etik Kullanım onay kutusunu işaretlemeniz gerekmektedir.",
     )
+    if not kvkk_etik_onay:
+        st.caption("🔒 Kendi dosyanızı yüklemek için yukarıdaki **KVKK ve Etik Kullanım** onay kutusunu işaretleyin (sağdaki hazır TÜBİTAK örneklerini doğrudan deneyebilirsiniz).")
 with up_col2:
     ornek_secenekler = {
         "Yüklenen Dosyayı Kullan": None,
