@@ -909,9 +909,10 @@ def _yuz_geometri_dogrula(
     marj: float = 1.3,
     boyut: int = 224,
     min_px: int = YUZ_MIN_PX,
+    min_score: float = YUZ_GUVEN_ESIGI,
 ) -> Optional[Dict[str, Any]]:
-    """YuNet tespitini (score >= 0.65), minimum 64x64 boyutu, %0.5 alan oranını,
-    5 nokta yüz geometrisini, kontrastı (std >= 18) ve netliği (Laplacian >= 25) doğrular."""
+    """YuNet tespitini (score >= min_score), minimum 64x64 boyutu, %0.5 alan oranını,
+    5 nokta yüz geometrisini, 224x224 ölçek-normalize kontrastı (std >= 18) ve netliği (Laplacian >= 25) doğrular."""
     if row is None or len(row) < 15:
         return None
     h, w = img_bgr.shape[:2]
@@ -923,7 +924,7 @@ def _yuz_geometri_dogrula(
     lm_x, lm_y = float(row[12]), float(row[13])
     score = float(row[14])
 
-    if score < YUZ_GUVEN_ESIGI or min(fw, fh) < min_px:
+    if score < min_score or min(fw, fh) < min_px:
         return None
 
     # Tekil yüz alanı tüm görüntü alanının %0.5'inden küçükse (cam yansıması / uzak arka plan) ele
@@ -982,14 +983,14 @@ def _yuz_geometri_dogrula(
     if kirpik.size == 0:
         return None
 
-    # Cam yansıması / puslu hayalet yüz filtresi: kontrast (std >= 18) ve netlik (Laplacian >= 25)
-    gri_kirpik = cv2.cvtColor(kirpik, cv2.COLOR_BGR2GRAY)
+    # Cam yansıması / puslu hayalet yüz filtresi: yüksek çözünürlüklü telefon selfielerinde
+    # Laplacian ölçek düşüşünü önlemek için 224x224 ölçek-normalize kırpıkta ölçülür.
+    sonuc = cv2.resize(kirpik, (boyut, boyut), interpolation=cv2.INTER_AREA)
+    gri_kirpik = cv2.cvtColor(sonuc, cv2.COLOR_BGR2GRAY)
     gri_std = float(np.std(gri_kirpik))
     lap_var = float(cv2.Laplacian(gri_kirpik, cv2.CV_64F).var())
     if gri_std < YUZ_KONTRAST_MIN_STD or lap_var < YUZ_NETLIK_MIN_LAPLACIAN:
         return None
-
-    sonuc = cv2.resize(kirpik, (boyut, boyut), interpolation=cv2.INTER_AREA)
     area_px = float(fw * fh)
     return {
         "bgr": sonuc,
@@ -1030,6 +1031,7 @@ def yuzleri_tespit_et_ve_sure(img_bgr, marj=1.3, boyut=224, max_faces=MAX_YUZ_SA
         det_img = img_bgr
         sx, sy = 1.0, 1.0
 
+    yedek_pad_kullanildi = False
     try:
         detector.setInputSize((det_w, det_h))
         _, faces = detector.detect(det_img)
@@ -1042,6 +1044,30 @@ def yuzleri_tespit_et_ve_sure(img_bgr, marj=1.3, boyut=224, max_faces=MAX_YUZ_SA
                 _, faces_ust = detector.detect(det_img[:ust_h, :])
                 if faces_ust is not None and len(faces_ust) > 0:
                     ham_tespitler = list(faces_ust)
+        if not ham_tespitler:
+            pad_x = max(16, int(round(det_w * 0.40)))
+            pad_y = max(16, int(round(det_h * 0.40)))
+            pad_img = cv2.copyMakeBorder(
+                det_img, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(0, 0, 0)
+            )
+            pad_h, pad_w = pad_img.shape[:2]
+            try:
+                if hasattr(detector, "setScoreThreshold"):
+                    detector.setScoreThreshold(0.45)
+                detector.setInputSize((pad_w, pad_h))
+                _, faces_pad = detector.detect(pad_img)
+                if faces_pad is not None and len(faces_pad) > 0:
+                    yedek_pad_kullanildi = True
+                    for fp in faces_pad:
+                        rp = np.array(fp, dtype=np.float32, copy=True)
+                        rp[0] -= pad_x
+                        rp[1] -= pad_y
+                        rp[4:14:2] -= pad_x
+                        rp[5:14:2] -= pad_y
+                        ham_tespitler.append(rp)
+            finally:
+                if hasattr(detector, "setScoreThreshold"):
+                    detector.setScoreThreshold(YUZ_GUVEN_ESIGI)
     except Exception:
         ham_tespitler = []
 
@@ -1054,9 +1080,12 @@ def yuzleri_tespit_et_ve_sure(img_bgr, marj=1.3, boyut=224, max_faces=MAX_YUZ_SA
             olcekli.append(r)
         ham_tespitler = olcekli
 
+    etkin_esik = 0.45 if yedek_pad_kullanildi else YUZ_GUVEN_ESIGI
     gecerli_yuzler = []
     for row in ham_tespitler:
-        item = _yuz_geometri_dogrula(row, img_bgr, marj=marj, boyut=boyut, min_px=YUZ_MIN_PX)
+        item = _yuz_geometri_dogrula(
+            row, img_bgr, marj=marj, boyut=boyut, min_px=YUZ_MIN_PX, min_score=etkin_esik
+        )
         if item is not None:
             gecerli_yuzler.append(item)
 
