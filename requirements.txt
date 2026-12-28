@@ -1,7 +1,8 @@
---extra-index-url https://download.pytorch.org/whl/cpu
+--find-links https://download.pytorch.org/whl/cpu/torch/
+--find-links https://download.pytorch.org/whl/cpu/torchvision/
 streamlit>=1.38.0,<2.0.0
-torch>=2.2.0,<3.0.0
-torchvision>=0.17.0,<1.0.0
+torch==2.16.0+cpu
+torchvision==0.29.2+cpu
 opencv-python-headless>=4.9.0,<6.0.0
 mediapipe>=0.10.14,<2.0.0
 Pillow>=10.0.0,<15.0.0
