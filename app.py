@@ -4,6 +4,7 @@ import glob
 import hashlib
 import html as html_lib
 import importlib
+import io
 import json
 import os
 import tempfile
@@ -18,7 +19,7 @@ import numpy as np
 import pandas as pd
 import streamlit as st
 import torch
-from PIL import Image
+from PIL import Image, ImageOps
 
 import anatomi_ve_sahne as _anatomi_modul
 importlib.reload(_anatomi_modul)  # sicak yeniden yayinda eski onbellekli modulun kalmasini onler
@@ -1016,20 +1017,42 @@ def yuzleri_tespit_et_ve_sure(img_bgr, marj=1.3, boyut=224, max_faces=MAX_YUZ_SA
         return [], (time.perf_counter() - t0) * 1000.0, bos_meta
 
     ham_tespitler = []
+    max_kenar = max(w, h)
+    if max_kenar > 800:
+        olcek = 800.0 / float(max_kenar)
+        det_w = max(16, int(round(w * olcek)))
+        det_h = max(16, int(round(h * olcek)))
+        det_img = cv2.resize(img_bgr, (det_w, det_h), interpolation=cv2.INTER_AREA)
+        sx = float(w) / float(det_w)
+        sy = float(h) / float(det_h)
+    else:
+        det_w, det_h = w, h
+        det_img = img_bgr
+        sx, sy = 1.0, 1.0
+
     try:
-        detector.setInputSize((w, h))
-        _, faces = detector.detect(img_bgr)
+        detector.setInputSize((det_w, det_h))
+        _, faces = detector.detect(det_img)
         if faces is not None and len(faces) > 0:
             ham_tespitler = list(faces)
-        if not ham_tespitler and h > w:
-            ust_h = int(h * 0.65)
+        if not ham_tespitler and det_h > det_w:
+            ust_h = int(det_h * 0.65)
             if ust_h >= 40:
-                detector.setInputSize((w, ust_h))
-                _, faces_ust = detector.detect(img_bgr[:ust_h, :])
+                detector.setInputSize((det_w, ust_h))
+                _, faces_ust = detector.detect(det_img[:ust_h, :])
                 if faces_ust is not None and len(faces_ust) > 0:
                     ham_tespitler = list(faces_ust)
     except Exception:
         ham_tespitler = []
+
+    if ham_tespitler and (sx != 1.0 or sy != 1.0):
+        olcekli = []
+        for row in ham_tespitler:
+            r = np.array(row, dtype=np.float32, copy=True)
+            r[0:14:2] *= sx
+            r[1:14:2] *= sy
+            olcekli.append(r)
+        ham_tespitler = olcekli
 
     gecerli_yuzler = []
     for row in ham_tespitler:
@@ -2599,7 +2622,13 @@ if aktif_veri_kaynagi is not None:
                                 "Lütfen standart H.264/MP4 kodlamalı bir video deneyin."
                             )
                     else:
-                        img = cv2.imdecode(np.frombuffer(ham_icerik, np.uint8), cv2.IMREAD_COLOR)
+                        img = None
+                        try:
+                            with Image.open(io.BytesIO(ham_icerik)) as _pil_im:
+                                _pil_im = ImageOps.exif_transpose(_pil_im)
+                                img = cv2.cvtColor(np.array(_pil_im.convert("RGB")), cv2.COLOR_RGB2BGR)
+                        except Exception:
+                            img = cv2.imdecode(np.frombuffer(ham_icerik, np.uint8), cv2.IMREAD_COLOR)
                         if img is None or img.size == 0:
                             okuma_hatasi = (
                                 "Görsel dosyası bozuk veya okunamıyor. Lütfen geçerli bir JPG, PNG veya WEBP dosyası yükleyin."
