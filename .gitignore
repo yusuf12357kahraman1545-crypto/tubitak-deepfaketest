@@ -9,3 +9,11 @@ venv/
 results/*.db
 *.log
 .DS_Store
+test_sets/**/*.png
+test_sets/**/*.jpg
+test_sets/**/*.jpeg
+test_sets/**/*.webp
+test_sets/*.png
+test_sets/*.jpg
+test_sets/*.jpeg
+test_sets/*.webp
