@@ -4,19 +4,30 @@ import os
 import time
 import cv2
 import numpy as np
-import mediapipe as mp
 from coklu_yontem_analiz import fft_ve_ela_hesapla
+
+try:
+    import mediapipe as mp
+    BaseOptions = mp.tasks.BaseOptions
+    PoseLandmarker = mp.tasks.vision.PoseLandmarker
+    PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
+    HandLandmarker = mp.tasks.vision.HandLandmarker
+    HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
+    VisionRunningMode = mp.tasks.vision.RunningMode
+    _MEDIAPIPE_IMPORT_HATA = ""
+except Exception as _mp_err:
+    mp = None
+    BaseOptions = None
+    PoseLandmarker = None
+    PoseLandmarkerOptions = None
+    HandLandmarker = None
+    HandLandmarkerOptions = None
+    VisionRunningMode = None
+    _MEDIAPIPE_IMPORT_HATA = f"{type(_mp_err).__name__}: {_mp_err}"
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 POSE_MODEL_YOL = os.path.join(BASE_DIR, "pose_landmarker_lite.task")
 HAND_MODEL_YOL = os.path.join(BASE_DIR, "hand_landmarker.task")
-
-BaseOptions = mp.tasks.BaseOptions
-PoseLandmarker = mp.tasks.vision.PoseLandmarker
-PoseLandmarkerOptions = mp.tasks.vision.PoseLandmarkerOptions
-HandLandmarker = mp.tasks.vision.HandLandmarker
-HandLandmarkerOptions = mp.tasks.vision.HandLandmarkerOptions
-VisionRunningMode = mp.tasks.vision.RunningMode
 
 
 MEDIAPIPE_SON_HATA = ""
@@ -25,6 +36,9 @@ MEDIAPIPE_SON_HATA = ""
 def mediapipe_modelleri_yukle():
     global MEDIAPIPE_SON_HATA
     MEDIAPIPE_SON_HATA = ""
+    if mp is None or BaseOptions is None:
+        MEDIAPIPE_SON_HATA = _MEDIAPIPE_IMPORT_HATA or "mediapipe yuklu degil (Bulut Hafif Modu)"
+        return None, None
     pose_lm, hand_lm = None, None
     hatalar = []
     cpu_delegate = getattr(getattr(BaseOptions, "Delegate", None), "CPU", None)
@@ -479,7 +493,7 @@ def anatomi_analiz_et(img_bgr, pose_lm, hand_lm, face_boxes=None):
     manipule_bolge = ""
 
     mp_img = None
-    if pose_lm is not None or hand_lm is not None:
+    if mp is not None and (pose_lm is not None or hand_lm is not None):
         try:
             mp_img = mp.Image(
                 image_format=mp.ImageFormat.SRGB,
